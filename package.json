@@ -1,0 +1,8 @@
+{
+  "name": "d2-clientes-servidor",
+  "version": "1.0.0",
+  "description": "Servidor de licencas e assinatura Pix do D2STREAMING Clientes",
+  "main": "server.js",
+  "scripts": { "start": "node server.js" },
+  "engines": { "node": ">=18" }
+}

@@ -1,0 +1,18 @@
+services:
+  - type: web
+    name: d2-clientes-servidor
+    env: node
+    plan: free
+    buildCommand: ""
+    startCommand: node server.js
+    envVars:
+      - key: MP_ACCESS_TOKEN
+        sync: false
+      - key: BASE_URL
+        sync: false
+      - key: PRECO
+        value: "15.00"
+      - key: DIAS_TESTE
+        value: "7"
+      - key: DIAS_PLANO
+        value: "30"
