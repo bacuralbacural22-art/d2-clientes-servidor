@@ -12,6 +12,15 @@
 // MODO TESTE: se MP_ACCESS_TOKEN estiver vazio ou comecar com "TEST-", o /pagar
 // gera um Pix FICTICIO (marcado como teste) e o /webhook aprova esse pagamento
 // ficticio, para testar o fluxo inteiro sem dinheiro real. NAO use em producao.
+//
+// COMPROVANTE ASSINADO (v2): cada resposta de licenca leva um licenca_token
+// assinado (HMAC) com aparelho + validade. O app guarda esse comprovante e
+// apresenta de volta; se o licencas.json for apagado (ex.: plano gratis do
+// Render reinicia/reimplanta e o disco e temporario), o servidor confere a
+// assinatura e restaura a licenca com a mesma validade, sem dar teste novo
+// nem cortar quem ja pagou. A chave da assinatura deriva do MP_ACCESS_TOKEN,
+// entao nao precisa de variavel nova. Limite: se o comprador limpar os dados
+// do app E o servidor tiver perdido a lista, o comprovante some junto.
 
 const http = require('http');
 const https = require('https');
@@ -50,19 +59,74 @@ function salvar() {
   });
 }
 
+// ---------- comprovante assinado da licenca ----------
+const CHAVE_ASSINATURA = MP_ACCESS_TOKEN || 'd2-clientes-modo-teste';
+
+function assinarLicenca(lic) {
+  const payload = Buffer.from(JSON.stringify({
+    d: lic.device_id, e: lic.expira_em, p: lic.pagou ? 1 : 0,
+  }), 'utf8').toString('base64url');
+  const sig = crypto.createHmac('sha256', CHAVE_ASSINATURA)
+    .update(payload).digest('base64url');
+  return payload + '.' + sig;
+}
+
+// Devolve {expira_em, pagou} se o comprovante for valido E for deste aparelho.
+function conferirComprovante(token, deviceId) {
+  try {
+    if (!token || typeof token !== 'string') return null;
+    const partes = token.split('.');
+    if (partes.length !== 2) return null;
+    const esperado = crypto.createHmac('sha256', CHAVE_ASSINATURA)
+      .update(partes[0]).digest('base64url');
+    const a = Buffer.from(partes[1]);
+    const b = Buffer.from(esperado);
+    if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) return null;
+    const dados = JSON.parse(Buffer.from(partes[0], 'base64url').toString('utf8'));
+    if (dados.d !== deviceId || !Number.isFinite(dados.e) || dados.e <= 0) return null;
+    return { expira_em: dados.e, pagou: dados.p === 1 };
+  } catch (e) { return null; }
+}
+
+// Se a lista do servidor foi apagada (disco temporario), restaura a licenca
+// a partir do comprovante assinado que o app apresenta. Nunca encurta uma
+// validade que o servidor ja conhece; so estende/restaura.
+function restaurarDoComprovante(deviceId, token) {
+  const comp = conferirComprovante(token, deviceId);
+  if (!comp) return null;
+  let lic = db.licencas[deviceId];
+  if (!lic) {
+    lic = {
+      device_id: deviceId, nome: '', criado_em: Date.now(),
+      expira_em: comp.expira_em, pagou: comp.pagou,
+    };
+    db.licencas[deviceId] = lic;
+    salvar();
+    console.log('Licenca restaurada do comprovante:', deviceId);
+  } else if (comp.expira_em > (lic.expira_em || 0)) {
+    lic.expira_em = comp.expira_em;
+    lic.pagou = lic.pagou || comp.pagou;
+    salvar();
+  }
+  return lic;
+}
+
 // ---------- licencas ----------
 function statusLicenca(lic) {
   if (!lic) return { status: 'novo', expira_em: null, dias_restantes: 0 };
   const agora = Date.now();
   const dias = Math.ceil((lic.expira_em - agora) / DIA_MS);
+  const base = {
+    expira_em: new Date(lic.expira_em).toISOString(),
+    licenca_token: assinarLicenca(lic),
+  };
   if (lic.expira_em > agora) {
-    return {
+    return Object.assign(base, {
       status: lic.pagou ? 'ativo' : 'teste',
-      expira_em: new Date(lic.expira_em).toISOString(),
       dias_restantes: dias,
-    };
+    });
   }
-  return { status: 'vencido', expira_em: new Date(lic.expira_em).toISOString(), dias_restantes: 0 };
+  return Object.assign(base, { status: 'vencido', dias_restantes: 0 });
 }
 
 function estenderLicenca(deviceId) {
@@ -204,7 +268,10 @@ const server = http.createServer(async (req, res) => {
       const body = await readBody(req);
       const deviceId = String(body.device_id || '').trim();
       if (!deviceId) return sendJson(res, 400, { erro: 'device_id obrigatorio' });
-      let lic = db.licencas[deviceId];
+      // Lista apagada no servidor? O comprovante assinado restaura a licenca
+      // antes de pensar em dar um teste novo.
+      let lic = restaurarDoComprovante(deviceId, body.licenca_token)
+        || db.licencas[deviceId];
       if (!lic) {
         lic = {
           device_id: deviceId,
@@ -225,7 +292,9 @@ const server = http.createServer(async (req, res) => {
     if (req.method === 'GET' && url.pathname === '/status') {
       const deviceId = String(url.searchParams.get('device_id') || '').trim();
       if (!deviceId) return sendJson(res, 400, { erro: 'device_id obrigatorio' });
-      return sendJson(res, 200, statusLicenca(db.licencas[deviceId]));
+      const lic = restaurarDoComprovante(deviceId, url.searchParams.get('licenca_token'))
+        || db.licencas[deviceId];
+      return sendJson(res, 200, statusLicenca(lic));
     }
 
     if (req.method === 'POST' && url.pathname === '/pagar') {
