@@ -52,6 +52,18 @@
 // producao o /conta/codigo responde que o envio nao esta configurado e
 // nenhum cadastro novo e criado ate configurar. O codigo nunca vai na
 // resposta HTTP.
+//
+// BACKUP NA NUVEM (v3.5): POST /backup/enviar e /backup/baixar, sempre
+// autenticados pelo sessao_token da conta (sem sessao valida, 401). O app
+// envia a lista de clientes (JSON) e o servidor guarda em conta.backup,
+// associado a conta; baixar devolve so o backup da propria conta.
+// ATENCAO: o backup contem as senhas dos clientes do dono em texto puro
+// dentro do JSON (igual ao backup manual do app). Ele viaja so via HTTPS
+// e fica no licencas.json do servidor: quem tem acesso ao servidor/arquivo
+// consegue ler. Nao exponha o licencas.json. No plano gratis do Render o
+// disco e temporario: um reinicio/reimplante pode apagar os backups junto
+// com as contas (a sessao/comprovante recria a conta, mas nao o backup);
+// o app reenvia sozinho na proxima alteracao/abertura.
 
 const http = require('http');
 const https = require('https');
@@ -566,7 +578,7 @@ function sendJson(res, code, obj) {
 function readBody(req) {
   return new Promise((resolve) => {
     let chunks = '';
-    req.on('data', (c) => { chunks += c; if (chunks.length > 1e6) req.destroy(); });
+    req.on('data', (c) => { chunks += c; if (chunks.length > 8e6) req.destroy(); });
     req.on('end', () => {
       try { resolve(chunks ? JSON.parse(chunks) : {}); } catch (e) { resolve({}); }
     });
@@ -582,7 +594,8 @@ const server = http.createServer(async (req, res) => {
       res.end('<h1>D2STREAMING Clientes - servidor online</h1><p>Assinatura: R$ ' +
         PRECO.toFixed(2).replace('.', ',') + '/mes, ' + DIAS_TESTE + ' dias gratis de teste.' +
         (MODO_TESTE ? ' <b>(MODO TESTE - Pix ficticio)</b>' : '') + '</p><p>Confirmacao por e-mail: ' +
-        (EMAIL_CONFIGURADO ? 'ativa.' : 'ainda nao configurada.') + '</p>');
+        (EMAIL_CONFIGURADO ? 'ativa.' : 'ainda nao configurada.') +
+        '</p><p>Backup na nuvem: ativo.</p>');
       return;
     }
 
@@ -813,6 +826,60 @@ const server = http.createServer(async (req, res) => {
       return sendJson(res, 200, Object.assign(statusConta(conta), {
         sessao_token: assinarSessao(conta),
       }));
+    }
+
+
+    // ----- backup na nuvem da conta (v3.5) -----
+    if (req.method === 'POST'
+        && (url.pathname === '/backup/enviar' || url.pathname === '/backup/baixar')) {
+      const body = await readBody(req);
+      if (body.sessao_token && sessaoInvalidada(body.sessao_token)) {
+        return sendJson(res, 401, ERRO_SESSAO_INVALIDA);
+      }
+      // So a propria conta, autenticada pela sessao: sem sessao valida
+      // nao envia nem baixa backup de ninguem.
+      const conta = contaDaSessao(body.sessao_token, body.licenca_token);
+      if (!conta) {
+        return sendJson(res, 401, {
+          erro: 'Entre na sua conta para usar o backup na nuvem.',
+          codigo: 'sem_sessao',
+        });
+      }
+      if (url.pathname === '/backup/baixar') {
+        return sendJson(res, 200, {
+          ok: true,
+          backup: conta.backup
+            ? { dados: conta.backup.dados, atualizado_em: conta.backup.atualizado_em }
+            : null,
+        });
+      }
+      const dados = typeof body.dados === 'string' ? body.dados : '';
+      if (!dados) {
+        return sendJson(res, 400, { erro: 'Backup vazio.', codigo: 'backup_vazio' });
+      }
+      if (dados.length > 4000000) {
+        return sendJson(res, 413, {
+          erro: 'Backup muito grande para enviar.', codigo: 'backup_grande',
+        });
+      }
+      let lista;
+      try { lista = JSON.parse(dados); } catch (e) { lista = null; }
+      if (!Array.isArray(lista)) {
+        return sendJson(res, 400, {
+          erro: 'Backup inválido: não é uma lista de clientes.',
+          codigo: 'backup_invalido',
+        });
+      }
+      conta.backup = {
+        dados,
+        atualizado_em: Date.now(),
+        clientes: lista.length,
+      };
+      salvar();
+      return sendJson(res, 200, {
+        ok: true,
+        backup: { atualizado_em: conta.backup.atualizado_em, clientes: lista.length },
+      });
     }
 
     if (req.method === 'POST' && url.pathname === '/registrar') {
