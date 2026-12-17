@@ -227,27 +227,53 @@ function dbTemDados() {
 // gravacoes continuam tentando o banco).
 let bancoEstado = DATABASE_URL ? 'erro' : 'sem-config';
 let poolBanco = null;
+// Descreve o erro do banco SEM a connection string/senha (so codigo e
+// mensagem), pra diagnostico nos logs do Render sem vazar segredo.
+function descreverErroBanco(e) {
+  let msg = String((e && e.message) || e || 'erro desconhecido');
+  msg = msg.replace(/postgres(?:ql)?:\/\/[^\s'"]+/gi, '[connection string omitida]');
+  msg = msg.replace(/password=[^\s&'"]+/gi, 'password=[omitida]');
+  const codigo = e && e.code ? ' [' + e.code + ']' : '';
+  return msg + codigo;
+}
+// A connection string do Neon termina com
+// "?sslmode=require&channel_binding=require". O driver pg nao entende
+// channel_binding (parametro do libpq) e a conexao cai; sslmode na URL
+// tambem pode brigar com a opcao ssl do Pool. Entao: le o sslmode pra
+// decidir o SSL, remove TODOS os parametros da URL (o pg recebe host,
+// usuario, senha e banco limpos) e passa o SSL pela opcao ssl do Pool.
+function prepararConexaoBanco(urlBruta) {
+  let usarSsl = true; // Neon exige SSL
+  let connectionString = urlBruta;
+  try {
+    const u = new URL(urlBruta);
+    const sslmode = (u.searchParams.get('sslmode') || '').toLowerCase();
+    if (sslmode === 'disable') usarSsl = false;
+    else if (u.hostname === 'localhost' || u.hostname === '127.0.0.1') {
+      usarSsl = sslmode === 'require' || sslmode.startsWith('verify');
+    }
+    u.search = '';
+    u.hash = '';
+    connectionString = u.toString();
+  } catch (e) { /* URL estranha: mantem como veio, com SSL */ }
+  return { connectionString, usarSsl };
+}
 if (DATABASE_URL) {
   try {
     const { Pool } = require('pg');
-    // Neon exige SSL; banco local de teste (localhost) nao usa.
-    let usarSsl = true;
-    try {
-      const u = new URL(DATABASE_URL);
-      if (u.hostname === 'localhost' || u.hostname === '127.0.0.1') {
-        usarSsl = /sslmode=(require|verify)/.test(u.search);
-      }
-    } catch (e) { /* URL estranha: mantem SSL */ }
+    const conexao = prepararConexaoBanco(DATABASE_URL);
     poolBanco = new Pool({
-      connectionString: DATABASE_URL,
-      ssl: usarSsl ? { rejectUnauthorized: false } : false,
+      connectionString: conexao.connectionString,
+      ssl: conexao.usarSsl ? { rejectUnauthorized: false } : false,
       max: 3,
       connectionTimeoutMillis: 15000,
     });
-    poolBanco.on('error', (e) => console.error('Banco (pool):', e.message));
+    poolBanco.on('error', (e) => console.error('Banco (pool):',
+      descreverErroBanco(e)));
   } catch (e) {
     console.error('DATABASE_URL existe mas a dependencia pg nao esta '
-      + 'instalada (suba o package.json novo junto):', e.message);
+      + 'instalada (suba o package.json novo junto):',
+      descreverErroBanco(e));
   }
 }
 const SQL_CRIAR_TABELA = 'CREATE TABLE IF NOT EXISTS d2_estado ('
@@ -289,15 +315,15 @@ async function carregarDoBanco() {
     } catch (e) {
       ultimoErro = e;
       console.error('Banco de dados: tentativa ' + tentativa
-        + ' falhou:', e.message);
+        + ' falhou:', descreverErroBanco(e));
       if (tentativa < 4) {
         await new Promise((ok) => setTimeout(ok, tentativa * 2000));
       }
     }
   }
-  console.error('Banco de dados: NAO conectou (' + (ultimoErro
-    && ultimoErro.message) + '). Subindo com o arquivo local; '
-    + 'confira a DATABASE_URL no Render.');
+  console.error('Banco de dados: NAO conectou ('
+    + descreverErroBanco(ultimoErro) + '). Subindo com o arquivo '
+    + 'local; confira a DATABASE_URL no Render.');
 }
 
 // ---------- valor do plano (editavel no painel /admin) ----------
@@ -395,7 +421,7 @@ function salvar() {
   }).catch((e) => {
     bancoEstado = 'erro';
     console.error('Banco de dados: erro gravando (arquivo local '
-      + 'guardou):', e.message);
+      + 'guardou):', descreverErroBanco(e));
     gravarArquivo();
   });
 }
