@@ -5,8 +5,8 @@
 //   PORT            porta HTTP (padrao 3000; Render/Railway definem sozinhos)
 //   MP_ACCESS_TOKEN Access Token de PRODUCAO do Mercado Pago (obrigatorio p/ Pix real)
 //   BASE_URL        URL publica do servidor, ex.: https://d2-clientes.onrender.com
-//   PRECO           preco mensal inicial em reais (padrao 15.00)
-//   DIAS_TESTE      dias gratis de teste inicial (padrao 7)
+//   PRECO           preco mensal inicial em reais (padrao 11.00)
+//   DIAS_TESTE      dias gratis de teste inicial (padrao 3)
 //   DIAS_PLANO      dias por pagamento inicial (padrao 30)
 //                   (depois de salvar no painel /admin, vale o valor
 //                   guardado no licencas.json, nao mais o da variavel)
@@ -60,6 +60,23 @@
 // producao o /conta/codigo responde que o envio nao esta configurado e
 // nenhum cadastro novo e criado ate configurar. O codigo nunca vai na
 // resposta HTTP.
+//
+// ESQUECI MINHA SENHA POS-WIPE (v3.9): pedir codigo da finalidade "senha"
+// NAO exige mais que a conta exista no servidor. Antes, se o plano gratis
+// do Render apagava o licencas.json, a conta sumia e o fluxo morria com
+// "nao achei conta com este e-mail" antes mesmo de enviar o codigo.
+// Agora o codigo e enviado para qualquer e-mail valido (com os mesmos
+// limites de reenvio/envios por hora) e quem digita o codigo certo prova
+// que e dono do e-mail: se a conta existe, troca a senha como antes; se
+// ela esta restaurada sem senha, define a senha mantendo validade/id; se
+// ela sumiu de vez, a conta e recriada nesse momento, herdando a validade
+// do aparelho/comprovante quando houver, ou comecando os dias gratis de
+// teste quando nao houver. Equilibrio anti-abuso: recriar exige o codigo
+// enviado ao e-mail e equivale ao cadastro normal (que tambem daria o
+// teste para esse e-mail se a conta nao existisse), entao nao abre brecha
+// nova de teste infinito; conta que existe e venceu continua existindo e
+// nao ganha teste de novo por esse caminho. De quebra, nao revelar se o
+// e-mail tem conta ou nao.
 //
 // BACKUP NA NUVEM (v3.5): POST /backup/enviar e /backup/baixar, sempre
 // autenticados pelo sessao_token da conta (sem sessao valida, 401). O app
@@ -126,8 +143,8 @@ const PORT = parseInt(process.env.PORT || '3000', 10);
 const MP_ACCESS_TOKEN = (process.env.MP_ACCESS_TOKEN || '').trim();
 const BASE_URL = (process.env.BASE_URL || '').replace(/\/+$/, '');
 // Padroes iniciais; depois de salvar no painel /admin, vale db.config.
-const PRECO_PADRAO = parseFloat(process.env.PRECO || '15.00');
-const DIAS_TESTE_PADRAO = parseInt(process.env.DIAS_TESTE || '7', 10);
+const PRECO_PADRAO = parseFloat(process.env.PRECO || '11.00');
+const DIAS_TESTE_PADRAO = parseInt(process.env.DIAS_TESTE || '3', 10);
 const DIAS_PLANO_PADRAO = parseInt(process.env.DIAS_PLANO || '30', 10);
 const MODO_TESTE = !MP_ACCESS_TOKEN || MP_ACCESS_TOKEN.startsWith('TEST-');
 const BREVO_API_KEY = (process.env.BREVO_API_KEY || '').trim();
@@ -597,6 +614,24 @@ function vincularAparelho(conta, deviceId, licencaToken) {
 }
 
 // ---------- licencas ----------
+// v3.8: dias restantes = diferenca de DATAS (fuso America/Fortaleza,
+// -03) entre hoje e o dia do vencimento. Antes era ceil do tempo que
+// faltava: 6 dias e algumas horas ainda mostrava "7 dias restantes" e
+// parecia que a contagem nao diminuia. Agora: criou a conta hoje com
+// 7 dias de teste -> mostra 7; amanha -> 6; ... no dia do vencimento
+// -> 0 e horas_restantes diz quanto falta ("vence hoje, faltam Xh").
+// Vale p/ qualquer duracao do painel (teste 2, 3, 7 dias...) e p/
+// assinatura paga. Nenhum caminho aqui empurra expira_em: so leitura.
+const FUSO_MS = -3 * 60 * 60 * 1000;
+function diaCivil(ms) { return Math.floor((ms + FUSO_MS) / DIA_MS); }
+function diasRestantesDe(expiraEm, agora) {
+  if (!expiraEm || expiraEm <= agora) return 0;
+  return Math.max(0, diaCivil(expiraEm) - diaCivil(agora));
+}
+function horasRestantesDe(expiraEm, agora) {
+  if (!expiraEm || expiraEm <= agora) return 0;
+  return Math.ceil((expiraEm - agora) / (60 * 60 * 1000));
+}
 function statusDe(expiraEm, pagou, licencaToken, extra, bloqueada) {
   const agora = Date.now();
   const base = Object.assign({
@@ -613,24 +648,25 @@ function statusDe(expiraEm, pagou, licencaToken, extra, bloqueada) {
     // de bloqueio/vencido), validade preservada para o desbloqueio.
     return Object.assign(base, {
       status: 'bloqueado',
-      dias_restantes: (expiraEm && expiraEm > agora)
-        ? Math.ceil((expiraEm - agora) / DIA_MS) : 0,
+      dias_restantes: diasRestantesDe(expiraEm, agora),
+      horas_restantes: horasRestantesDe(expiraEm, agora),
     });
   }
   if (expiraEm && expiraEm > agora) {
     return Object.assign(base, {
       status: pagou ? 'ativo' : 'teste',
-      dias_restantes: Math.ceil((expiraEm - agora) / DIA_MS),
+      dias_restantes: diasRestantesDe(expiraEm, agora),
+      horas_restantes: horasRestantesDe(expiraEm, agora),
     });
   }
-  if (!expiraEm) return Object.assign(base, { status: 'novo', dias_restantes: 0 });
-  return Object.assign(base, { status: 'vencido', dias_restantes: 0 });
+  if (!expiraEm) return Object.assign(base, { status: 'novo', dias_restantes: 0, horas_restantes: 0 });
+  return Object.assign(base, { status: 'vencido', dias_restantes: 0, horas_restantes: 0 });
 }
 
 function statusLicenca(lic) {
   if (!lic) {
     return {
-      status: 'novo', expira_em: null, dias_restantes: 0,
+      status: 'novo', expira_em: null, dias_restantes: 0, horas_restantes: 0,
       preco: precoAtual(), dias_plano: diasPlano(), dias_teste: diasTeste(),
       bloqueada: false, aviso: avisoAtual(),
     };
@@ -976,7 +1012,8 @@ function dadosAdmin() {
       email: conta.email || email,
       situacao,
       bloqueada: !!conta.bloqueada,
-      dias_restantes: expira > agora ? Math.ceil((expira - agora) / DIA_MS) : 0,
+      dias_restantes: diasRestantesDe(expira, agora),
+      horas_restantes: horasRestantesDe(expira, agora),
       expira_em: expira || null,
       criado_em: conta.criado_em || null,
     };
@@ -1711,12 +1748,12 @@ const server = http.createServer(async (req, res) => {
           codigo: 'email_existente',
         });
       }
-      if (finalidade === 'senha' && (!contaExistente || !contaExistente.senha_hash)) {
-        return sendJson(res, 404, {
-          erro: 'Não achei conta com este e-mail. Confira o e-mail ou crie uma conta.',
-          codigo: 'nao_encontrado',
-        });
-      }
+      // v3.9: finalidade "senha" NAO barra e-mail sem conta no servidor.
+      // Se o licencas.json foi apagado (plano gratis do Render), a conta
+      // some daqui, mas o dono do e-mail ainda prova a posse com o codigo
+      // e a conta e recuperada/recriada no /conta/redefinir-senha. Tambem
+      // evita revelar quais e-mails tem conta. Os limites de reenvio e de
+      // envios por hora abaixo continuam valendo contra abuso.
       if (!EMAIL_CONFIGURADO && !MODO_TESTE) {
         return sendJson(res, 503, {
           erro: 'O envio do código de confirmação ainda não está configurado. Fale com o suporte.',
@@ -1858,7 +1895,9 @@ const server = http.createServer(async (req, res) => {
       const conta = db.contas[email];
       if (!conta || !conta.senha_hash) {
         return sendJson(res, 404, {
-          erro: 'Não achei conta com este e-mail. Confira o e-mail ou crie uma conta.',
+          erro: 'Não achei conta com este e-mail. Confira o e-mail, toque em '
+            + '"Esqueci minha senha" para recuperar pelo código do e-mail, '
+            + 'ou crie uma conta.',
           codigo: 'nao_encontrado',
         });
       }
@@ -1888,23 +1927,52 @@ const server = http.createServer(async (req, res) => {
       if (novaSenha.length < 6) {
         return sendJson(res, 400, { erro: 'A senha precisa ter pelo menos 6 caracteres.', codigo: 'senha_curta' });
       }
-      const conta = db.contas[email];
-      if (!conta || !conta.senha_hash) {
-        return sendJson(res, 404, {
-          erro: 'Não achei conta com este e-mail. Confira o e-mail ou crie uma conta.',
-          codigo: 'nao_encontrado',
-        });
-      }
       if (!String(body.codigo || '').trim()) {
         return sendJson(res, 400, {
           erro: 'Digite o código de 6 números que chegou no seu e-mail.',
           codigo: 'codigo_faltando',
         });
       }
+      // v3.9: o codigo e conferido ANTES de olhar se a conta existe.
+      // Codigo certo = dono do e-mail provado. So entao:
+      //  - conta existe com senha: troca a senha (comportamento de antes);
+      //  - conta restaurada sem senha (wipe + sessao antiga): define a
+      //    senha mantendo id, validade e backup;
+      //  - conta sumiu de vez (wipe sem sessao): recria a conta agora.
+      //    A validade vem do aparelho/comprovante se houver (vincular
+      //    abaixo); sem validade nenhuma, comeca os dias gratis de teste,
+      //    igual a um cadastro novo com esse e-mail — sem brecha nova,
+      //    porque o cadastro normal ja daria o mesmo teste e conta que
+      //    existe (mesmo vencida) nunca cai neste ramo.
       const erroCodigo = conferirCodigo(email, 'senha', body.codigo);
       if (erroCodigo) {
         return sendJson(res, erroCodigo.http,
           { erro: erroCodigo.erro, codigo: erroCodigo.codigo });
+      }
+      let conta = db.contas[email];
+      let contaRecriada = false;
+      if (!conta) {
+        conta = {
+          id: crypto.randomUUID(), email, salt: null, senha_hash: null,
+          criado_em: Date.now(), expira_em: 0, pagou: false,
+        };
+        db.contas[email] = conta;
+        contaRecriada = true;
+        // O app manda o comprovante assinado da conta (licenca_token):
+        // se ele conferir, a validade paga/teste dele e herdada, para
+        // quem ja pagou nao cair so nos dias gratis apos o wipe. E o
+        // mesmo principio da migracao de licenca do aparelho no login:
+        // posse do comprovante + codigo do e-mail.
+        const compConta = conferirPayload(body.licenca_token);
+        if (compConta && compConta.c && Number.isFinite(compConta.e)
+            && compConta.e > 0) {
+          conta.expira_em = compConta.e;
+          conta.pagou = compConta.p === 1;
+        }
+        console.log('Conta recriada via esqueci minha senha:', email);
+      } else if (!conta.senha_hash) {
+        delete conta.restaurada;
+        console.log('Senha definida para conta restaurada via codigo:', email);
       }
       definirSenha(conta, novaSenha);
       // Invalida as sessoes antigas (outros aparelhos precisam logar de
@@ -1918,6 +1986,18 @@ const server = http.createServer(async (req, res) => {
       delete tentativasLogin[email];
       salvar();
       vincularAparelho(conta, String(body.device_id || '').trim(), body.licenca_token);
+      if (contaRecriada && !conta.expira_em) {
+        // Conta recriada sem validade herdada do aparelho: comeca os dias
+        // gratis de teste, igual a um cadastro novo (ver nota da v3.9).
+        conta.expira_em = Date.now() + diasTeste() * DIA_MS;
+        salvar();
+      }
+      if (contaRecriada) {
+        notificarDono('♻️ Conta recuperada — D2STREAMING Clientes',
+          'A conta ' + email + ' nao estava mais no servidor (provavel '
+          + 'apagamento da lista no plano gratis) e foi recriada pelo '
+          + '"esqueci minha senha" com o codigo do e-mail.');
+      }
       console.log('Senha redefinida via codigo:', email);
       return sendJson(res, 200, Object.assign(statusConta(conta), {
         sessao_token: assinarSessao(conta),
