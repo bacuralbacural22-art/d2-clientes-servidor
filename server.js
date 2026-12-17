@@ -122,11 +122,12 @@
 // Render), historico/cupons/aviso/bloqueios somem junto com as contas
 // (a sessao/comprovante recria a conta, mas nao essas coisas).
 //
-// AVISO DE ATUALIZACAO DO APP (v3.9): a config persistida (db.config)
+// AVISO DE ATUALIZACAO DO APP (v3.9; padrao 4.0/22 desde a v4.0,
+// que tambem poe a faixa "Atualizar" fixa na tela principal): a config persistida (db.config)
 // ganha versao_app / versao_codigo_app / link_download_app, editaveis
 // no painel /admin (secao "Atualizacao do aplicativo", POST
-// /admin/atualizacao, so com sessao admin). Padrao inicial 3.9 /
-// codigo 21 / link do GitHub, para ninguem receber aviso a toa; se o
+// /admin/atualizacao, so com sessao admin). Padrao inicial 4.0 /
+// codigo 22 / link do GitHub, para ninguem receber aviso a toa; se o
 // licencas.json for apagado (wipe do Render), volta a esse padrao ate
 // o dono salvar de novo. Toda resposta de status/login/cadastro leva
 // tambem versao_mais_nova, versao_codigo_mais_nova e link_download:
@@ -158,8 +159,8 @@ const PRECO_PADRAO = parseFloat(process.env.PRECO || '11.00');
 const DIAS_TESTE_PADRAO = parseInt(process.env.DIAS_TESTE || '3', 10);
 const DIAS_PLANO_PADRAO = parseInt(process.env.DIAS_PLANO || '30', 10);
 // Aviso de atualizacao (v3.9): padroes ate o dono salvar no painel.
-const VERSAO_APP_PADRAO = '3.9';
-const VERSAO_CODIGO_APP_PADRAO = 21;
+const VERSAO_APP_PADRAO = '4.0';
+const VERSAO_CODIGO_APP_PADRAO = 22;
 const LINK_DOWNLOAD_APP_PADRAO = 'https://github.com/bacuralbacural22-art/'
   + 'd2streaming-clientes-app/raw/main/D2STREAMING-Clientes.apk';
 const MODO_TESTE = !MP_ACCESS_TOKEN || MP_ACCESS_TOKEN.startsWith('TEST-');
@@ -204,7 +205,7 @@ function diasTeste() {
 }
 // ---------- aviso de atualizacao do app (v3.9) ----------
 // Valores guardados em db.config (licencas.json); valor ausente ou
-// invalido cai no padrao 3.9/21/link do GitHub (ex.: apos wipe).
+// invalido cai no padrao 4.0/22/link do GitHub (ex.: apos wipe).
 function versaoAppValida(texto) {
   return /^\d+\.\d+(\.\d+)?$/.test(String(texto || '').trim());
 }
@@ -1388,7 +1389,7 @@ function paginaPainelAdmin(url, aviso) {
     + '<label>Código da versão<input type="number" name="versao_codigo_app" '
     + 'min="1" step="1" required value="' + dados.versao_codigo_app + '">'
     + '<span class="pequeno">É o número interno que sobe a cada versão: '
-    + '3.9 = 21, próxima 22, depois 23...</span></label>'
+    + '4.0 = 22, próxima 23, depois 24...</span></label>'
     + '<label style="flex:1;min-width:240px">Link de download do APK'
     + '<input type="url" name="link_download_app" required '
     + 'style="width:100%" value="'
@@ -1794,7 +1795,7 @@ const server = http.createServer(async (req, res) => {
               || parseInt(codigoTxt, 10) <= 0
               || parseInt(codigoTxt, 10) > 2147483647) {
             return responder(null, 'Código da versão inválido: digite um '
-              + 'número inteiro positivo (3.9 = 21, próxima 22...).');
+              + 'número inteiro positivo (4.0 = 22, próxima 23...).');
           }
           if (!linkDownloadValido(linkDownload)) {
             return responder(null, 'Link de download inválido: digite um '
