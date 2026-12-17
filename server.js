@@ -10,6 +10,9 @@
 //   DIAS_PLANO      dias adicionados a cada pagamento (padrao 30)
 //   BREVO_API_KEY   chave API do Brevo (envio do codigo de confirmacao)
 //   EMAIL_REMETENTE e-mail remetente verificado no Brevo
+//   ADMIN_SENHA     senha do painel do dono em /admin (quantos assinantes
+//                   tem, situacao de cada conta). Sem ela, o painel fica
+//                   bloqueado. Nunca coloque a senha neste arquivo.
 //
 // MODO TESTE: se MP_ACCESS_TOKEN estiver vazio ou comecar com "TEST-", o /pagar
 // gera um Pix FICTICIO (marcado como teste) e o /webhook aprova esse pagamento
@@ -81,6 +84,7 @@ const MODO_TESTE = !MP_ACCESS_TOKEN || MP_ACCESS_TOKEN.startsWith('TEST-');
 const BREVO_API_KEY = (process.env.BREVO_API_KEY || '').trim();
 const EMAIL_REMETENTE = (process.env.EMAIL_REMETENTE || '').trim();
 const EMAIL_CONFIGURADO = !!(BREVO_API_KEY && EMAIL_REMETENTE);
+const ADMIN_SENHA = (process.env.ADMIN_SENHA || '').trim();
 const DIA_MS = 24 * 60 * 60 * 1000;
 const DB_FILE = path.join(__dirname, 'licencas.json');
 
@@ -568,6 +572,243 @@ async function processarPagamento(paymentId) {
   return true;
 }
 
+
+// ---------- painel do dono (/admin) ----------
+// So o dono entra, com a senha da variavel ADMIN_SENHA. A sessao vai num
+// cookie assinado (HMAC com chave derivada da propria senha: trocou a
+// senha, as sessoes antigas param de valer), httpOnly, 8 horas.
+const ADMIN_SESSAO_MS = 8 * 60 * 60 * 1000;
+const ADMIN_MAX_TENTATIVAS = 5;
+const ADMIN_BLOQUEIO_MS = 10 * 60 * 1000;
+const tentativasAdmin = {}; // ip -> {n, ate}
+
+function chaveAdmin() {
+  return crypto.createHmac('sha256', CHAVE_ASSINATURA)
+    .update('admin:' + ADMIN_SENHA).digest();
+}
+
+function assinarSessaoAdmin() {
+  const payload = Buffer.from(JSON.stringify(
+    { t: 'admin', exp: Date.now() + ADMIN_SESSAO_MS }), 'utf8').toString('base64url');
+  const sig = crypto.createHmac('sha256', chaveAdmin())
+    .update(payload).digest('base64url');
+  return payload + '.' + sig;
+}
+
+function sessaoAdminValida(req) {
+  if (!ADMIN_SENHA) return false;
+  try {
+    const cookies = {};
+    for (const parte of String(req.headers.cookie || '').split(';')) {
+      const i = parte.indexOf('=');
+      if (i > 0) cookies[parte.slice(0, i).trim()] = parte.slice(i + 1).trim();
+    }
+    const token = cookies.admin_sessao || '';
+    const partes = token.split('.');
+    if (partes.length !== 2) return false;
+    const esperado = crypto.createHmac('sha256', chaveAdmin())
+      .update(partes[0]).digest('base64url');
+    const a = Buffer.from(partes[1]);
+    const b = Buffer.from(esperado);
+    if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) return false;
+    const dados = JSON.parse(Buffer.from(partes[0], 'base64url').toString('utf8'));
+    return dados.t === 'admin' && Number.isFinite(dados.exp) && dados.exp > Date.now();
+  } catch (e) { return false; }
+}
+
+// Comparacao em tempo constante (hash dos dois lados, mesmo tamanho).
+function senhaAdminConfere(digitada) {
+  const a = crypto.createHash('sha256').update(String(digitada || '')).digest();
+  const b = crypto.createHash('sha256').update(ADMIN_SENHA).digest();
+  return crypto.timingSafeEqual(a, b);
+}
+
+function ipDoPedido(req) {
+  const fwd = String(req.headers['x-forwarded-for'] || '').split(',')[0].trim();
+  return fwd || req.socket.remoteAddress || 'desconhecido';
+}
+
+function escaparHtml(texto) {
+  return String(texto == null ? '' : texto)
+    .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+}
+
+function formatarData(ms) {
+  if (!ms) return '-';
+  const d = new Date(ms);
+  const dd = String(d.getDate()).padStart(2, '0');
+  const mm = String(d.getMonth() + 1).padStart(2, '0');
+  return dd + '/' + mm + '/' + d.getFullYear();
+}
+
+function formatarReais(valor) {
+  return 'R$ ' + valor.toFixed(2).replace('.', ',');
+}
+
+// Dados do painel: SO assinatura (e-mail, situacao, prazos). Nunca senha,
+// token, chave ou backup de clientes.
+function dadosAdmin() {
+  const agora = Date.now();
+  const contas = Object.keys(db.contas).map((email) => {
+    const conta = db.contas[email];
+    const expira = conta.expira_em || 0;
+    const situacao = expira > agora ? (conta.pagou ? 'ativo' : 'teste') : 'vencido';
+    return {
+      email: conta.email || email,
+      situacao,
+      dias_restantes: expira > agora ? Math.ceil((expira - agora) / DIA_MS) : 0,
+      expira_em: expira || null,
+      criado_em: conta.criado_em || null,
+    };
+  }).sort((a, b) => (a.expira_em || 0) - (b.expira_em || 0));
+  const totais = {
+    contas: contas.length,
+    teste: contas.filter((c) => c.situacao === 'teste').length,
+    ativos: contas.filter((c) => c.situacao === 'ativo').length,
+    vencidos: contas.filter((c) => c.situacao === 'vencido').length,
+  };
+  return {
+    totais,
+    preco: PRECO,
+    // Estimativa pelos prazos (ativos pagos x preco), nao extrato.
+    receita_estimada_mes: totais.ativos * PRECO,
+    contas,
+    gerado_em: agora,
+  };
+}
+
+const ADMIN_CSS = '<style>'
+  + 'body{font-family:Arial,sans-serif;background:#141014;color:#f5eef2;margin:0;padding:16px}'
+  + 'h1{color:#ff4da6;font-size:22px;margin:4px 0 2px}'
+  + '.sub{color:#c9b8c4;font-size:14px;margin:0 0 16px}'
+  + '.cartoes{display:flex;flex-wrap:wrap;gap:10px;margin-bottom:14px}'
+  + '.cartao{background:#241a21;border:1px solid #4a2b3d;border-radius:12px;'
+  + 'padding:12px 14px;min-width:120px;flex:1}'
+  + '.cartao .n{font-size:28px;font-weight:bold;color:#fff}'
+  + '.cartao .r{font-size:13px;color:#c9b8c4}'
+  + '.aviso{background:#2b1d12;border:1px solid #6b4a1f;border-radius:10px;'
+  + 'padding:10px 12px;font-size:14px;margin-bottom:14px}'
+  + '.erro{background:#3a1420;border:1px solid #8a2447;border-radius:10px;'
+  + 'padding:10px 12px;font-size:14px;margin-bottom:14px}'
+  + 'form.busca{display:flex;flex-wrap:wrap;gap:8px;margin-bottom:12px}'
+  + 'input,select{font-size:16px;padding:10px;border-radius:10px;'
+  + 'border:1px solid #4a2b3d;background:#241a21;color:#fff}'
+  + 'input[type=search]{flex:1;min-width:160px}'
+  + 'button,a.botao{font-size:16px;padding:10px 16px;border-radius:10px;border:0;'
+  + 'background:#ff4da6;color:#fff;font-weight:bold;cursor:pointer;'
+  + 'text-decoration:none;display:inline-block}'
+  + 'a.botao.sec,button.sec{background:#3a2a34}'
+  + 'table{width:100%;border-collapse:collapse;font-size:14px}'
+  + 'th,td{text-align:left;padding:9px 6px;border-bottom:1px solid #3a2a34;'
+  + 'word-break:break-all}'
+  + 'th{color:#c9b8c4;font-size:12px;text-transform:uppercase}'
+  + '.selo{padding:2px 8px;border-radius:999px;font-size:12px;font-weight:bold;'
+  + 'white-space:nowrap}'
+  + '.selo.ativo{background:#14532d;color:#86efac}'
+  + '.selo.teste{background:#574408;color:#fde68a}'
+  + '.selo.vencido{background:#5b1a24;color:#fca5a5}'
+  + '.rodape{color:#c9b8c4;font-size:13px;margin-top:16px;line-height:1.5}'
+  + '.login{max-width:360px;margin:8vh auto 0}'
+  + '.login input{width:100%;box-sizing:border-box;margin-bottom:10px}'
+  + '.login button{width:100%}'
+  + '</style>';
+
+function paginaAdmin(titulo, corpo) {
+  return '<!DOCTYPE html><html lang="pt-BR"><head><meta charset="utf-8">'
+    + '<meta name="viewport" content="width=device-width, initial-scale=1">'
+    + '<meta name="robots" content="noindex,nofollow">'
+    + '<title>' + escaparHtml(titulo) + '</title>' + ADMIN_CSS
+    + '</head><body>' + corpo + '</body></html>';
+}
+
+function sendHtml(res, code, html, extraHeaders) {
+  res.writeHead(code, Object.assign(
+    { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' },
+    extraHeaders || {}));
+  res.end(html);
+}
+
+function paginaLoginAdmin(mensagemErro) {
+  return paginaAdmin('Painel do dono — D2STREAMING Clientes',
+    '<div class="login"><h1>🔐 Painel do dono</h1>'
+    + '<p class="sub">D2STREAMING Clientes — quantos assinantes você tem</p>'
+    + (mensagemErro ? '<div class="erro">' + escaparHtml(mensagemErro) + '</div>' : '')
+    + '<form method="POST" action="/admin/login">'
+    + '<input type="password" name="senha" placeholder="Senha do painel" '
+    + 'autocomplete="current-password" autofocus required>'
+    + '<button type="submit">Entrar</button></form>'
+    + '<p class="rodape">Só o dono entra aqui. A senha é a que você colocou '
+    + 'na variável ADMIN_SENHA no Render.</p></div>');
+}
+
+function paginaPainelAdmin(url) {
+  const dados = dadosAdmin();
+  const q = String(url.searchParams.get('q') || '').trim().toLowerCase();
+  const situacao = String(url.searchParams.get('situacao') || '').trim();
+  const lista = dados.contas.filter((c) =>
+    (!q || c.email.toLowerCase().includes(q))
+    && (!situacao || c.situacao === situacao));
+  const rotulo = { ativo: '✅ Ativo pago', teste: '🎁 Teste grátis', vencido: '⛔ Vencido' };
+  const linhas = lista.map((c) => '<tr><td>' + escaparHtml(c.email) + '</td>'
+    + '<td><span class="selo ' + c.situacao + '">' + rotulo[c.situacao] + '</span></td>'
+    + '<td>' + (c.situacao === 'vencido' ? '-' : c.dias_restantes + ' dia(s)') + '</td>'
+    + '<td>' + formatarData(c.expira_em) + '</td>'
+    + '<td>' + formatarData(c.criado_em) + '</td></tr>').join('');
+  const opcao = (valor, texto) => '<option value="' + valor + '"'
+    + (situacao === valor ? ' selected' : '') + '>' + texto + '</option>';
+  return paginaAdmin('Painel do dono — D2STREAMING Clientes',
+    '<h1>📊 Painel do dono</h1>'
+    + '<p class="sub">D2STREAMING Clientes — seus assinantes do aplicativo</p>'
+    + '<div class="cartoes">'
+    + '<div class="cartao"><div class="n">' + dados.totais.contas + '</div>'
+    + '<div class="r">contas cadastradas</div></div>'
+    + '<div class="cartao"><div class="n">' + dados.totais.ativos + '</div>'
+    + '<div class="r">✅ assinantes ativos pagos</div></div>'
+    + '<div class="cartao"><div class="n">' + dados.totais.teste + '</div>'
+    + '<div class="r">🎁 em teste grátis</div></div>'
+    + '<div class="cartao"><div class="n">' + dados.totais.vencidos + '</div>'
+    + '<div class="r">⛔ vencidos</div></div>'
+    + '<div class="cartao"><div class="n">' + formatarReais(dados.receita_estimada_mes) + '</div>'
+    + '<div class="r">receita estimada/mês (' + dados.totais.ativos + ' × '
+    + formatarReais(dados.preco) + ')</div></div>'
+    + '</div>'
+    + '<div class="aviso">💡 A receita é uma <b>estimativa</b> pelos prazos '
+    + '(assinantes ativos × preço), não é o extrato do Mercado Pago.</div>'
+    + '<form class="busca" method="GET" action="/admin">'
+    + '<input type="search" name="q" placeholder="Buscar por e-mail" value="'
+    + escaparHtml(url.searchParams.get('q') || '') + '">'
+    + '<select name="situacao">'
+    + opcao('', 'Todas as situações') + opcao('ativo', '✅ Ativos pagos')
+    + opcao('teste', '🎁 Teste grátis') + opcao('vencido', '⛔ Vencidos')
+    + '</select><button type="submit">Buscar</button>'
+    + '<a class="botao sec" href="/admin">🔄 Atualizar</a></form>'
+    + '<p class="sub">Mostrando ' + lista.length + ' de ' + dados.totais.contas
+    + ' conta(s), ordenadas pelo vencimento (quem vence primeiro, no topo).</p>'
+    + (lista.length
+      ? '<table><tr><th>E-mail</th><th>Situação</th><th>Restam</th>'
+        + '<th>Vence em</th><th>Cadastro</th></tr>' + linhas + '</table>'
+      : '<p>Nenhuma conta encontrada com esse filtro.</p>')
+    + '<p class="rodape">Atualizado agora. Se o servidor reiniciar e apagar '
+    + 'a lista (plano grátis do Render), as contas voltam a aparecer conforme '
+    + 'cada comprador abre o aplicativo.</p>'
+    + '<form method="POST" action="/admin/sair">'
+    + '<button class="sec" type="submit">Sair do painel</button></form>');
+}
+
+function readForm(req) {
+  return new Promise((resolve) => {
+    let chunks = '';
+    req.on('data', (c) => { chunks += c; if (chunks.length > 1e5) req.destroy(); });
+    req.on('end', () => {
+      const dados = {};
+      for (const [k, v] of new URLSearchParams(chunks)) dados[k] = v;
+      resolve(dados);
+    });
+    req.on('error', () => resolve({}));
+  });
+}
+
 // ---------- HTTP ----------
 function sendJson(res, code, obj) {
   const data = JSON.stringify(obj);
@@ -595,8 +836,79 @@ const server = http.createServer(async (req, res) => {
         PRECO.toFixed(2).replace('.', ',') + '/mes, ' + DIAS_TESTE + ' dias gratis de teste.' +
         (MODO_TESTE ? ' <b>(MODO TESTE - Pix ficticio)</b>' : '') + '</p><p>Confirmacao por e-mail: ' +
         (EMAIL_CONFIGURADO ? 'ativa.' : 'ainda nao configurada.') +
-        '</p><p>Backup na nuvem: ativo.</p>');
+        '</p><p>Backup na nuvem: ativo.</p><p>Painel do dono (/admin): ' +
+        (ADMIN_SENHA ? 'ativo.' : 'ainda nao configurado.') + '</p>');
       return;
+    }
+
+
+    // ----- painel do dono (/admin) -----
+    if (url.pathname === '/admin' || url.pathname === '/admin/login'
+        || url.pathname === '/admin/sair' || url.pathname === '/admin/dados') {
+      if (!ADMIN_SENHA) {
+        if (url.pathname === '/admin/dados') {
+          return sendJson(res, 503, {
+            erro: 'O painel do dono ainda não foi configurado (falta a variável ADMIN_SENHA no servidor).',
+            codigo: 'admin_nao_configurado',
+          });
+        }
+        return sendHtml(res, 503, paginaAdmin('Painel do dono — D2STREAMING Clientes',
+          '<div class="login"><h1>🔐 Painel do dono</h1>'
+          + '<div class="aviso">O painel ainda não foi configurado. '
+          + 'Adicione a variável <b>ADMIN_SENHA</b> no Render (Environment), '
+          + 'com uma senha inventada por você, e salve para o servidor reiniciar.</div></div>'));
+      }
+      if (req.method === 'POST' && url.pathname === '/admin/login') {
+        const ip = ipDoPedido(req);
+        const tent = tentativasAdmin[ip] || { n: 0, ate: 0 };
+        if (tent.ate > Date.now()) {
+          const minutos = Math.ceil((tent.ate - Date.now()) / 60000);
+          return sendHtml(res, 429, paginaLoginAdmin(
+            'Muitas senhas erradas. Aguarde ' + minutos + ' minuto(s) e tente de novo.'));
+        }
+        const form = await readForm(req);
+        if (!senhaAdminConfere(form.senha)) {
+          tent.n++;
+          if (tent.n >= ADMIN_MAX_TENTATIVAS) {
+            tent.ate = Date.now() + ADMIN_BLOQUEIO_MS;
+            tent.n = 0;
+          }
+          tentativasAdmin[ip] = tent;
+          console.warn('Senha do painel errada (IP ' + ip + ')');
+          return sendHtml(res, 401, paginaLoginAdmin('Senha errada. Confira e tente de novo.'));
+        }
+        delete tentativasAdmin[ip];
+        const seguro = BASE_URL.startsWith('https://')
+          || String(req.headers['x-forwarded-proto'] || '') === 'https';
+        res.writeHead(303, {
+          Location: '/admin',
+          'Set-Cookie': 'admin_sessao=' + assinarSessaoAdmin()
+            + '; HttpOnly; Path=/admin; SameSite=Lax; Max-Age='
+            + Math.floor(ADMIN_SESSAO_MS / 1000) + (seguro ? '; Secure' : ''),
+        });
+        return res.end();
+      }
+      if (req.method === 'POST' && url.pathname === '/admin/sair') {
+        res.writeHead(303, {
+          Location: '/admin',
+          'Set-Cookie': 'admin_sessao=; HttpOnly; Path=/admin; SameSite=Lax; Max-Age=0',
+        });
+        return res.end();
+      }
+      if (req.method === 'GET' && url.pathname === '/admin/dados') {
+        if (!sessaoAdminValida(req)) {
+          return sendJson(res, 401, {
+            erro: 'Entre no painel do dono para ver os dados.',
+            codigo: 'admin_sem_sessao',
+          });
+        }
+        return sendJson(res, 200, dadosAdmin());
+      }
+      if (req.method === 'GET' && url.pathname === '/admin') {
+        if (!sessaoAdminValida(req)) return sendHtml(res, 200, paginaLoginAdmin(''));
+        return sendHtml(res, 200, paginaPainelAdmin(url));
+      }
+      return sendJson(res, 404, { erro: 'rota nao encontrada' });
     }
 
     // ----- conta: pedir codigo de confirmacao (cadastro / senha) -----
@@ -978,5 +1290,7 @@ server.listen(PORT, () => {
   console.log('Servidor D2STREAMING Clientes na porta ' + PORT +
     (MODO_TESTE ? ' (MODO TESTE - Pix ficticio)' : ' (producao, Mercado Pago)') +
     (EMAIL_CONFIGURADO ? ' | codigo por e-mail: Brevo configurado'
-      : ' | codigo por e-mail: NAO configurado (BREVO_API_KEY/EMAIL_REMETENTE)'));
+      : ' | codigo por e-mail: NAO configurado (BREVO_API_KEY/EMAIL_REMETENTE)')
+    + (ADMIN_SENHA ? ' | painel /admin: ativo'
+      : ' | painel /admin: NAO configurado (ADMIN_SENHA)'));
 });
