@@ -8,6 +8,8 @@
 //   PRECO           preco mensal em reais (padrao 15.00)
 //   DIAS_TESTE      dias gratis de teste (padrao 7)
 //   DIAS_PLANO      dias adicionados a cada pagamento (padrao 30)
+//   BREVO_API_KEY   chave API do Brevo (envio do codigo de confirmacao)
+//   EMAIL_REMETENTE e-mail remetente verificado no Brevo
 //
 // MODO TESTE: se MP_ACCESS_TOKEN estiver vazio ou comecar com "TEST-", o /pagar
 // gera um Pix FICTICIO (marcado como teste) e o /webhook aprova esse pagamento
@@ -37,6 +39,19 @@
 // novo). Limite: se o servidor perdeu a lista E a pessoa trocou de celular
 // sem sessao guardada, o login por e-mail/senha nao encontra a conta ate o
 // aparelho antigo abrir o app de novo (a sessao dele recria a conta).
+//
+// CODIGO DE CONFIRMACAO POR E-MAIL (v3.2): POST /conta/codigo gera um
+// codigo de 6 digitos (guardado so como hash HMAC, vale 10 minutos, maximo
+// 5 tentativas, reenvio apos 60s e no maximo 5 envios por e-mail/hora) e
+// envia pela API do Brevo (BREVO_API_KEY + EMAIL_REMETENTE verificado).
+// /conta/registrar exige o codigo da finalidade "cadastro"; o mesmo
+// mecanismo atende "esqueci minha senha" (finalidade "senha" +
+// POST /conta/redefinir-senha, que invalida as sessoes antigas). Contas ja
+// existentes e o login NAO pedem codigo. Sem BREVO_API_KEY/EMAIL_REMETENTE:
+// em modo teste (local) o codigo e logado no console para testar; em
+// producao o /conta/codigo responde que o envio nao esta configurado e
+// nenhum cadastro novo e criado ate configurar. O codigo nunca vai na
+// resposta HTTP.
 
 const http = require('http');
 const https = require('https');
@@ -51,6 +66,9 @@ const PRECO = parseFloat(process.env.PRECO || '15.00');
 const DIAS_TESTE = parseInt(process.env.DIAS_TESTE || '7', 10);
 const DIAS_PLANO = parseInt(process.env.DIAS_PLANO || '30', 10);
 const MODO_TESTE = !MP_ACCESS_TOKEN || MP_ACCESS_TOKEN.startsWith('TEST-');
+const BREVO_API_KEY = (process.env.BREVO_API_KEY || '').trim();
+const EMAIL_REMETENTE = (process.env.EMAIL_REMETENTE || '').trim();
+const EMAIL_CONFIGURADO = !!(BREVO_API_KEY && EMAIL_REMETENTE);
 const DIA_MS = 24 * 60 * 60 * 1000;
 const DB_FILE = path.join(__dirname, 'licencas.json');
 
@@ -180,6 +198,9 @@ const SESSAO_DIAS = 180;
 function assinarSessao(conta) {
   return assinarPayload({
     t: 'sessao', c: conta.id, email: conta.email,
+    // v: versao da sessao. Redefinir a senha incrementa e invalida as
+    // sessoes antigas (tokens com v diferente sao recusados).
+    v: conta.sessao_versao || 0,
     exp: Date.now() + SESSAO_DIAS * DIA_MS,
   });
 }
@@ -199,12 +220,15 @@ function contaDaSessao(sessaoToken, licencaToken) {
       criado_em: Date.now(),
       expira_em: comp ? comp.expira_em : 0,
       pagou: comp ? comp.pagou : false,
+      sessao_versao: dados.v || 0,
       restaurada: true,
     };
     db.contas[dados.email] = conta;
     salvar();
     console.log('Conta restaurada da sessao:', dados.email);
   } else {
+    // Sessao emitida antes de uma redefinicao de senha: recusada.
+    if ((dados.v || 0) !== (conta.sessao_versao || 0)) return null;
     const comp = conferirComprovanteConta(licencaToken, conta.id);
     if (comp && comp.expira_em > (conta.expira_em || 0)) {
       conta.expira_em = comp.expira_em;
@@ -214,6 +238,20 @@ function contaDaSessao(sessaoToken, licencaToken) {
   }
   return conta;
 }
+
+// Sessao com assinatura valida mas emitida antes de uma redefinicao de
+// senha: o app deve sair da conta e pedir login de novo.
+function sessaoInvalidada(sessaoToken) {
+  const dados = conferirPayload(sessaoToken);
+  if (!dados || dados.t !== 'sessao' || !dados.c) return false;
+  const conta = contaPorId(dados.c);
+  return !!conta && (dados.v || 0) !== (conta.sessao_versao || 0);
+}
+
+const ERRO_SESSAO_INVALIDA = {
+  erro: 'Sua senha foi redefinida. Entre de novo com seu e-mail e a nova senha.',
+  codigo: 'sessao_invalida',
+};
 
 // Tentativas de login erradas: trava simples em memoria (some no reinicio).
 const tentativasLogin = {}; // email -> {n, ate}
@@ -226,6 +264,106 @@ function registrarFalhaLogin(email) {
   t.n++;
   if (t.n >= 10) { t.ate = Date.now() + 10 * 60 * 1000; t.n = 0; }
   tentativasLogin[email] = t;
+}
+
+// ---------- codigo de confirmacao por e-mail (v3.2) ----------
+// Codigos vivem so em memoria (somem no reinicio; basta pedir outro).
+// Guardamos apenas o hash HMAC, nunca o codigo em texto puro.
+// CODIGO_VALIDADE_SEGUNDOS existe so para teste automatizado; padrao 10 min.
+const CODIGO_VALIDADE_MS = (parseInt(process.env.CODIGO_VALIDADE_SEGUNDOS || '600', 10) || 600) * 1000;
+const CODIGO_REENVIO_MS = 60 * 1000;
+const CODIGO_MAX_TENTATIVAS = 5;
+const CODIGO_MAX_ENVIOS_HORA = 5;
+const codigos = {};        // "email|finalidade" -> {hash, expira_em, tentativas, ultimo_envio}
+const enviosCodigo = {};   // email -> [timestamps dos envios na ultima hora]
+
+function hashCodigo(email, finalidade, codigo) {
+  return crypto.createHmac('sha256', CHAVE_ASSINATURA)
+    .update(email + '|' + finalidade + '|' + codigo).digest('hex');
+}
+
+function gerarCodigo(email, finalidade) {
+  const codigo = String(crypto.randomInt(0, 1000000)).padStart(6, '0');
+  codigos[email + '|' + finalidade] = {
+    hash: hashCodigo(email, finalidade, codigo),
+    expira_em: Date.now() + CODIGO_VALIDADE_MS,
+    tentativas: 0,
+    ultimo_envio: Date.now(),
+  };
+  const agora = Date.now();
+  enviosCodigo[email] = (enviosCodigo[email] || [])
+    .filter((t) => agora - t < 60 * 60 * 1000);
+  enviosCodigo[email].push(agora);
+  return codigo;
+}
+
+// Confere e CONSOME o codigo (uso unico). Devolve null se ok, ou
+// {http, erro, codigo} com a mensagem pronta para o app.
+function conferirCodigo(email, finalidade, codigoDigitado) {
+  const chave = email + '|' + finalidade;
+  const reg = codigos[chave];
+  const digitado = String(codigoDigitado || '').trim();
+  if (!reg || reg.expira_em < Date.now()) {
+    delete codigos[chave];
+    return {
+      http: 400, codigo: 'codigo_expirado',
+      erro: 'Este código expirou ou não foi pedido. Toque em "Reenviar código" para receber um novo.',
+    };
+  }
+  const a = Buffer.from(hashCodigo(email, finalidade, digitado), 'hex');
+  const b = Buffer.from(reg.hash, 'hex');
+  if (a.length === b.length && crypto.timingSafeEqual(a, b)) {
+    delete codigos[chave];
+    return null;
+  }
+  reg.tentativas++;
+  if (reg.tentativas >= CODIGO_MAX_TENTATIVAS) {
+    delete codigos[chave];
+    return {
+      http: 429, codigo: 'codigo_tentativas',
+      erro: 'Muitas tentativas erradas com este código. Toque em "Reenviar código" para receber um novo.',
+    };
+  }
+  return {
+    http: 400, codigo: 'codigo_errado',
+    erro: 'Código errado. Confira os 6 números que chegaram no seu e-mail e tente de novo.',
+  };
+}
+
+function enviarEmailBrevo(para, assunto, texto) {
+  return new Promise((resolve, reject) => {
+    const data = JSON.stringify({
+      sender: { name: 'D2STREAMING Clientes', email: EMAIL_REMETENTE },
+      to: [{ email: para }],
+      subject: assunto,
+      textContent: texto,
+      htmlContent: '<div style="font-family:Arial,sans-serif;font-size:16px;color:#222">'
+        + texto.split('\n').map((l) => '<p>' + l.replace(/</g, '&lt;') + '</p>').join('')
+        + '</div>',
+    });
+    const req = https.request({
+      hostname: 'api.brevo.com',
+      path: '/v3/smtp/email',
+      method: 'POST',
+      headers: {
+        'api-key': BREVO_API_KEY,
+        'Content-Type': 'application/json',
+        'Accept': 'application/json',
+      },
+    }, (res) => {
+      let chunks = '';
+      res.on('data', (c) => chunks += c);
+      res.on('end', () => {
+        if (res.statusCode >= 200 && res.statusCode < 300) resolve();
+        else reject(new Error('Brevo recusou o envio (HTTP ' + res.statusCode + '): '
+          + chunks.slice(0, 200)));
+      });
+    });
+    req.on('error', reject);
+    req.setTimeout(20000, () => req.destroy(new Error('timeout')));
+    req.write(data);
+    req.end();
+  });
 }
 
 // Migra/funde a licenca do aparelho na conta (vale a maior validade, sem
@@ -443,11 +581,96 @@ const server = http.createServer(async (req, res) => {
       res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
       res.end('<h1>D2STREAMING Clientes - servidor online</h1><p>Assinatura: R$ ' +
         PRECO.toFixed(2).replace('.', ',') + '/mes, ' + DIAS_TESTE + ' dias gratis de teste.' +
-        (MODO_TESTE ? ' <b>(MODO TESTE - Pix ficticio)</b>' : '') + '</p>');
+        (MODO_TESTE ? ' <b>(MODO TESTE - Pix ficticio)</b>' : '') + '</p><p>Confirmacao por e-mail: ' +
+        (EMAIL_CONFIGURADO ? 'ativa.' : 'ainda nao configurada.') + '</p>');
       return;
     }
 
-    // ----- conta: cadastro -----
+    // ----- conta: pedir codigo de confirmacao (cadastro / senha) -----
+    if (req.method === 'POST' && url.pathname === '/conta/codigo') {
+      const body = await readBody(req);
+      const email = normalizarEmail(body.email);
+      const finalidade = String(body.finalidade || '');
+      if (!EMAIL_RE.test(email)) {
+        return sendJson(res, 400, { erro: 'Digite um e-mail válido.', codigo: 'email_invalido' });
+      }
+      if (finalidade !== 'cadastro' && finalidade !== 'senha') {
+        return sendJson(res, 400, { erro: 'Finalidade inválida.', codigo: 'finalidade_invalida' });
+      }
+      const contaExistente = db.contas[email];
+      if (finalidade === 'cadastro' && contaExistente && contaExistente.senha_hash) {
+        return sendJson(res, 409, {
+          erro: 'Este e-mail já tem conta. Toque em "Entrar" e use sua senha.',
+          codigo: 'email_existente',
+        });
+      }
+      if (finalidade === 'senha' && (!contaExistente || !contaExistente.senha_hash)) {
+        return sendJson(res, 404, {
+          erro: 'Não achei conta com este e-mail. Confira o e-mail ou crie uma conta.',
+          codigo: 'nao_encontrado',
+        });
+      }
+      if (!EMAIL_CONFIGURADO && !MODO_TESTE) {
+        return sendJson(res, 503, {
+          erro: 'O envio do código de confirmação ainda não está configurado. Fale com o suporte.',
+          codigo: 'email_nao_configurado',
+        });
+      }
+      const agora = Date.now();
+      const anterior = codigos[email + '|' + finalidade];
+      if (anterior && agora - anterior.ultimo_envio < CODIGO_REENVIO_MS) {
+        const espera = Math.ceil((CODIGO_REENVIO_MS - (agora - anterior.ultimo_envio)) / 1000);
+        return sendJson(res, 429, {
+          erro: 'Aguarde ' + espera + 's para pedir outro código.',
+          codigo: 'aguarde_reenvio', espera_segundos: espera,
+        });
+      }
+      const enviosRecentes = (enviosCodigo[email] || [])
+        .filter((t) => agora - t < 60 * 60 * 1000);
+      enviosCodigo[email] = enviosRecentes;
+      if (enviosRecentes.length >= CODIGO_MAX_ENVIOS_HORA) {
+        return sendJson(res, 429, {
+          erro: 'Muitos códigos pedidos para este e-mail. Aguarde uma hora e tente de novo.',
+          codigo: 'limite_envios',
+        });
+      }
+      const codigo = gerarCodigo(email, finalidade);
+      if (!EMAIL_CONFIGURADO) {
+        // Modo teste (local): nao envia e-mail; o codigo vai so para o
+        // console do servidor, para testar o fluxo. Nunca na resposta.
+        console.log('[MODO TESTE] Codigo de confirmacao (' + finalidade + ') para '
+          + email + ': ' + codigo);
+        return sendJson(res, 200, {
+          ok: true, teste: true,
+          aviso: 'Envio de e-mail não configurado (modo teste): código gerado no servidor.',
+        });
+      }
+      const assunto = finalidade === 'cadastro'
+        ? 'Seu código de confirmação — D2STREAMING Clientes'
+        : 'Código para redefinir sua senha — D2STREAMING Clientes';
+      const texto = 'Olá!\n'
+        + (finalidade === 'cadastro'
+          ? 'Seu código de confirmação do D2STREAMING Clientes é ' + codigo + '.\n'
+          : 'Seu código para redefinir a senha do D2STREAMING Clientes é ' + codigo + '.\n')
+        + 'Vale por 10 minutos. Digite ele no aplicativo para continuar.\n'
+        + 'Se não foi você que pediu, ignore este e-mail.';
+      try {
+        await enviarEmailBrevo(email, assunto, texto);
+      } catch (e) {
+        // Nao recebeu: apaga o codigo e libera pedir de novo na hora.
+        delete codigos[email + '|' + finalidade];
+        enviosCodigo[email] = (enviosCodigo[email] || []).slice(0, -1);
+        console.error('Erro enviando codigo para', email + ':', e.message);
+        return sendJson(res, 502, {
+          erro: 'Não consegui enviar o código para o seu e-mail agora. Confira o e-mail e tente de novo.',
+          codigo: 'envio_falhou',
+        });
+      }
+      console.log('Codigo de confirmacao (' + finalidade + ') enviado para', email);
+      return sendJson(res, 200, { ok: true });
+    }
+
+    // ----- conta: cadastro (exige codigo de confirmacao) -----
     if (req.method === 'POST' && url.pathname === '/conta/registrar') {
       const body = await readBody(req);
       const email = normalizarEmail(body.email);
@@ -465,6 +688,21 @@ const server = http.createServer(async (req, res) => {
           codigo: 'email_existente',
         });
       }
+      // v3.2: cadastro so com o codigo que chegou no e-mail. App antigo
+      // (sem o campo codigo) recebe o aviso para atualizar; login antigo
+      // continua funcionando normalmente.
+      if (!String(body.codigo || '').trim()) {
+        return sendJson(res, 400, {
+          erro: 'O cadastro agora precisa do código de confirmação enviado ao e-mail. '
+            + 'Atualize o aplicativo para a versão mais nova e tente de novo.',
+          codigo: 'codigo_faltando',
+        });
+      }
+      const erroCodigo = conferirCodigo(email, 'cadastro', body.codigo);
+      if (erroCodigo) {
+        return sendJson(res, erroCodigo.http,
+          { erro: erroCodigo.erro, codigo: erroCodigo.codigo });
+      }
       if (!conta) {
         conta = {
           id: crypto.randomUUID(), email, salt: null, senha_hash: null,
@@ -475,6 +713,8 @@ const server = http.createServer(async (req, res) => {
       } else {
         // Conta restaurada apos perda da lista (sem senha): registrar de
         // novo com o mesmo e-mail redefine a senha e mantem a validade.
+        // Desde a v3.2 isso exige o codigo enviado ao e-mail, entao so o
+        // dono do e-mail consegue.
         delete conta.restaurada;
         console.log('Senha redefinida para conta restaurada:', email);
       }
@@ -528,9 +768,59 @@ const server = http.createServer(async (req, res) => {
       }));
     }
 
+    // ----- conta: esqueci minha senha (codigo por e-mail) -----
+    if (req.method === 'POST' && url.pathname === '/conta/redefinir-senha') {
+      const body = await readBody(req);
+      const email = normalizarEmail(body.email);
+      const novaSenha = String(body.nova_senha || '');
+      if (!EMAIL_RE.test(email)) {
+        return sendJson(res, 400, { erro: 'Digite um e-mail válido.', codigo: 'email_invalido' });
+      }
+      if (novaSenha.length < 6) {
+        return sendJson(res, 400, { erro: 'A senha precisa ter pelo menos 6 caracteres.', codigo: 'senha_curta' });
+      }
+      const conta = db.contas[email];
+      if (!conta || !conta.senha_hash) {
+        return sendJson(res, 404, {
+          erro: 'Não achei conta com este e-mail. Confira o e-mail ou crie uma conta.',
+          codigo: 'nao_encontrado',
+        });
+      }
+      if (!String(body.codigo || '').trim()) {
+        return sendJson(res, 400, {
+          erro: 'Digite o código de 6 números que chegou no seu e-mail.',
+          codigo: 'codigo_faltando',
+        });
+      }
+      const erroCodigo = conferirCodigo(email, 'senha', body.codigo);
+      if (erroCodigo) {
+        return sendJson(res, erroCodigo.http,
+          { erro: erroCodigo.erro, codigo: erroCodigo.codigo });
+      }
+      definirSenha(conta, novaSenha);
+      // Invalida as sessoes antigas (outros aparelhos precisam logar de
+      // novo) e desvincula os aparelhos; o aparelho atual revincula abaixo.
+      conta.sessao_versao = (conta.sessao_versao || 0) + 1;
+      for (const id of Object.keys(db.licencas)) {
+        if (db.licencas[id].conta_email === conta.email) {
+          delete db.licencas[id].conta_email;
+        }
+      }
+      delete tentativasLogin[email];
+      salvar();
+      vincularAparelho(conta, String(body.device_id || '').trim(), body.licenca_token);
+      console.log('Senha redefinida via codigo:', email);
+      return sendJson(res, 200, Object.assign(statusConta(conta), {
+        sessao_token: assinarSessao(conta),
+      }));
+    }
+
     if (req.method === 'POST' && url.pathname === '/registrar') {
       const body = await readBody(req);
       const deviceId = String(body.device_id || '').trim();
+      if (body.sessao_token && sessaoInvalidada(body.sessao_token)) {
+        return sendJson(res, 401, ERRO_SESSAO_INVALIDA);
+      }
       // Logado: a licenca e a da conta.
       const conta = contaDaSessao(body.sessao_token, body.licenca_token);
       if (conta) {
@@ -560,6 +850,10 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (req.method === 'GET' && url.pathname === '/status') {
+      if (url.searchParams.get('sessao_token')
+          && sessaoInvalidada(url.searchParams.get('sessao_token'))) {
+        return sendJson(res, 401, ERRO_SESSAO_INVALIDA);
+      }
       const conta = contaDaSessao(
         url.searchParams.get('sessao_token'), url.searchParams.get('licenca_token'));
       if (conta) return sendJson(res, 200, statusConta(conta));
@@ -572,6 +866,9 @@ const server = http.createServer(async (req, res) => {
 
     if (req.method === 'POST' && url.pathname === '/pagar') {
       const body = await readBody(req);
+      if (body.sessao_token && sessaoInvalidada(body.sessao_token)) {
+        return sendJson(res, 401, ERRO_SESSAO_INVALIDA);
+      }
       const conta = contaDaSessao(body.sessao_token, body.licenca_token);
       if (conta) {
         const pag = await criarPagamentoPix('conta:' + conta.id, conta.email);
@@ -612,5 +909,7 @@ const server = http.createServer(async (req, res) => {
 
 server.listen(PORT, () => {
   console.log('Servidor D2STREAMING Clientes na porta ' + PORT +
-    (MODO_TESTE ? ' (MODO TESTE - Pix ficticio)' : ' (producao, Mercado Pago)'));
+    (MODO_TESTE ? ' (MODO TESTE - Pix ficticio)' : ' (producao, Mercado Pago)') +
+    (EMAIL_CONFIGURADO ? ' | codigo por e-mail: Brevo configurado'
+      : ' | codigo por e-mail: NAO configurado (BREVO_API_KEY/EMAIL_REMETENTE)'));
 });
