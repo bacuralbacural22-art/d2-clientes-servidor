@@ -1199,6 +1199,39 @@ const ADMIN_CSS = '<style>'
   + '.grafico .rotulo{font-size:11px;color:#c9b8c4;margin-top:4px;'
   + 'text-align:center}'
   + '.pequeno{font-size:12px;color:#c9b8c4}'
+  + '.layout{display:flex;gap:18px;align-items:flex-start;max-width:1280px;margin:0 auto}'
+  + '.lateral{position:sticky;top:16px;width:232px;flex:0 0 232px;'
+  + 'background:#1d1319;border:1px solid #4a2b3d;border-radius:14px;padding:14px 10px}'
+  + '.lateral .marca{font-size:19px;font-weight:bold;color:#ff4da6;padding:2px 10px 0}'
+  + '.lateral .marca-sub{font-size:12px;color:#c9b8c4;padding:2px 10px 12px;'
+  + 'border-bottom:1px solid #3a2a34;margin-bottom:10px}'
+  + '.menu{display:flex;flex-direction:column;gap:4px}'
+  + '.menu a{display:flex;justify-content:space-between;align-items:center;gap:8px;'
+  + 'color:#f5eef2;text-decoration:none;font-size:15px;padding:11px 10px;'
+  + 'border-radius:10px}'
+  + '.menu a:hover{background:#2c1e27}'
+  + '.menu a.ativa{background:#ff4da6;color:#fff;font-weight:bold}'
+  + '.menu .cont{background:#3a2a34;color:#f5eef2;border-radius:999px;'
+  + 'font-size:12px;padding:1px 8px;font-weight:bold}'
+  + '.menu a.ativa .cont{background:rgba(255,255,255,.25)}'
+  + '.lateral .sair{margin-top:12px;border-top:1px solid #3a2a34;padding-top:12px}'
+  + '.lateral .sair button{width:100%}'
+  + '.conteudo{flex:1;min-width:0}'
+  + '.secao{display:none}'
+  + '.secao.ativa{display:block}'
+  + '.secao>h2:first-child{margin-top:2px}'
+  + '.tabela-rola{overflow-x:auto}'
+  + '@media (max-width:760px){'
+  + 'body{padding:10px}'
+  + '.layout{flex-direction:column;gap:12px}'
+  + '.lateral{position:static;width:auto;flex:none;align-self:stretch;padding:10px}'
+  + '.lateral .marca,.lateral .marca-sub{display:none}'
+  + '.menu{flex-direction:row;overflow-x:auto;padding-bottom:4px;'
+  + '-webkit-overflow-scrolling:touch}'
+  + '.menu a{white-space:nowrap;padding:10px 12px}'
+  + '.lateral .sair{margin-top:8px;padding-top:8px}'
+  + '.lateral .sair button{width:auto}'
+  + '}'
   + '</style>';
 
 function paginaAdmin(titulo, corpo) {
@@ -1326,9 +1359,39 @@ function paginaPainelAdmin(url, aviso) {
   }).join('');
 
   const avisoCfg = dados.aviso_compradores;
-  return paginaAdmin('Painel do dono — D2STREAMING Clientes',
-    '<h1>📊 Painel do dono</h1>'
-    + '<p class="sub">D2STREAMING Clientes — seus assinantes do aplicativo</p>'
+
+  // Menu lateral (pedido do Daniel): cada opcao mostra so a sua secao.
+  // A secao aberta vem de ?secao= (ou da acao que acabou de salvar);
+  // busca/filtro de contas abre direto em Contas.
+  const SECOES = [
+    ['visao', '📊 Visão geral'],
+    ['contas', '👥 Contas'],
+    ['plano', '💰 Valor do plano'],
+    ['pagamentos', '🧾 Pagamentos'],
+    ['cupons', '🏷️ Cupons'],
+    ['aviso', '📣 Aviso pros compradores'],
+    ['atualizacao', '🔄 Atualização do aplicativo'],
+    ['config', '⚙️ Configurações'],
+  ];
+  let secaoAtual = String(aviso.secao || url.searchParams.get('secao') || '');
+  if (q || situacao) secaoAtual = 'contas';
+  if (!SECOES.some(([id]) => id === secaoAtual)) secaoAtual = 'visao';
+  const contagemMenu = {
+    contas: dados.totais.contas,
+    cupons: dados.cupons.length,
+  };
+  const menu = SECOES.map(([id, rotulo]) =>
+    '<a href="/admin?secao=' + id + '" data-secao="' + id + '"'
+    + (id === secaoAtual ? ' class="ativa"' : '') + '><span>' + rotulo
+    + '</span>' + (contagemMenu[id] != null
+      ? '<span class="cont">' + contagemMenu[id] + '</span>' : '')
+    + '</a>').join('');
+  const secao = (id, corpo) => '<section class="secao'
+    + (id === secaoAtual ? ' ativa' : '') + '" id="secao-' + id + '">'
+    + corpo + '</section>';
+
+  const secVisao =
+    '<h2 style="font-size:20px;margin:0 0 12px">📊 Visão geral</h2>'
     + '<div class="cartoes">'
     + '<div class="cartao"><div class="n">' + dados.totais.contas + '</div>'
     + '<div class="r">contas cadastradas</div></div>'
@@ -1350,9 +1413,40 @@ function paginaPainelAdmin(url, aviso) {
     + '</div>'
     + '<div class="aviso">💡 A receita é uma <b>estimativa</b> pelos prazos '
     + '(assinantes ativos × preço), não é o extrato do Mercado Pago.</div>'
-    + (aviso.ok ? '<div class="ok">' + escaparHtml(aviso.ok) + '</div>' : '')
-    + (aviso.erro ? '<div class="erro">' + escaparHtml(aviso.erro) + '</div>' : '')
-    + '<div class="plano"><h2>💰 Valor do plano</h2>'
+    + '<div class="plano"><h2>📈 Crescimento — contas novas por semana</h2>'
+    + '<p class="sub" style="margin:0">Últimas 8 semanas (a atual ainda '
+    + 'está correndo), pela data de cadastro.'
+    + (dados.grafico.sem_data
+      ? ' ' + dados.grafico.sem_data + ' conta(s) sem data de cadastro '
+        + 'ficaram fora do gráfico.'
+      : '')
+    + '</p><div class="grafico">' + barras + '</div></div>';
+
+  const secContas =
+    '<h2 style="font-size:20px;margin:0 0 8px">👥 Contas</h2>'
+    + '<p class="sub" style="margin:0 0 10px">🎁 Dar dias estende o prazo '
+    + 'na hora (só adiciona). 🚫 Bloquear corta o acesso e impede o '
+    + 'pagamento até desbloquear; desbloquear volta com o prazo que tinha.</p>'
+    + '<form class="busca" method="GET" action="/admin">'
+    + '<input type="hidden" name="secao" value="contas">'
+    + '<input type="search" name="q" placeholder="Buscar por e-mail" value="'
+    + escaparHtml(url.searchParams.get('q') || '') + '">'
+    + '<select name="situacao">'
+    + opcao('', 'Todas as situações') + opcao('ativo', '✅ Ativos pagos')
+    + opcao('teste', '🎁 Teste grátis') + opcao('vencido', '⛔ Vencidos')
+    + opcao('bloqueado', '🚫 Bloqueadas')
+    + '</select><button type="submit">Buscar</button>'
+    + '<a class="botao sec" href="/admin?secao=contas">🔄 Atualizar</a></form>'
+    + '<p class="sub">Mostrando ' + lista.length + ' de ' + dados.totais.contas
+    + ' conta(s), ordenadas pelo vencimento (quem vence primeiro, no topo).</p>'
+    + (lista.length
+      ? '<div class="tabela-rola"><table><tr><th>E-mail</th><th>Situação</th>'
+        + '<th>Restam</th><th>Vence em</th><th>Cadastro</th><th>Ações</th></tr>'
+        + linhas + '</table></div>'
+      : '<p>Nenhuma conta encontrada com esse filtro.</p>');
+
+  const secPlano =
+    '<div class="plano"><h2>💰 Valor do plano</h2>'
     + '<p class="sub" style="margin:0">Hoje: <b>' + formatarReais(dados.preco)
     + '</b> por ' + dados.dias_plano + ' dias, com ' + dados.dias_teste
     + ' dia(s) de teste grátis. Mudou aqui, vale na hora para os próximos '
@@ -1368,10 +1462,73 @@ function paginaPainelAdmin(url, aviso) {
     + 'min="1" max="366" required value="' + dados.dias_plano + '"></label>'
     + '<label>Dias de teste grátis<input type="number" name="dias_teste" '
     + 'min="0" max="90" required value="' + dados.dias_teste + '"></label>'
-    + '<button type="submit">Salvar valor</button></form></div>'
+    + '<button type="submit">Salvar valor</button></form></div>';
 
-    // 🔄 Atualização do aplicativo (v3.9)
-    + '<div class="plano"><h2>🔄 Atualização do aplicativo</h2>'
+  const secPagamentos =
+    '<div class="plano"><h2>🧾 Histórico de pagamentos</h2>'
+    + '<p class="sub" style="margin:0">Pix aprovados, mais recentes '
+    + 'primeiro (mostrando ' + dados.historico.length + ' de '
+    + dados.historico_total + '). Recebido neste mês: <b>'
+    + formatarReais(dados.recebido_mes_atual) + '</b> · mês anterior: <b>'
+    + formatarReais(dados.recebido_mes_anterior) + '</b>.</p>'
+    + '<div class="aviso" style="margin:10px 0 0">ℹ️ O histórico começa a '
+    + 'contar desta versão do servidor: pagamentos anteriores não aparecem aqui.</div>'
+    + (dados.historico.length
+      ? '<div class="tabela-rola"><table style="margin-top:10px"><tr>'
+        + '<th>Data/hora</th><th>Conta</th><th>Valor</th><th>Dias</th>'
+        + '<th>Cupom</th><th>Pagamento</th></tr>'
+        + linhasHistorico + '</table></div>'
+      : '<p class="sub" style="margin:10px 0 0">Nenhum pagamento registrado ainda.</p>')
+    + '</div>';
+
+  const secCupons =
+    '<div class="plano"><h2>🏷️ Cupons de desconto</h2>'
+    + '<p class="sub" style="margin:0">O comprador digita o código na hora '
+    + 'de pagar e o Pix já sai com desconto (mínimo R$ 1,00). Cada conta '
+    + 'usa o mesmo cupom uma vez só; o uso conta quando o pagamento é '
+    + 'aprovado.</p>'
+    + '<form method="POST" action="/admin/cupom/criar">'
+    + '<label>Código<input type="text" name="codigo" required maxlength="30" '
+    + 'placeholder="Ex.: NATAL10" style="text-transform:uppercase"></label>'
+    + '<label>Tipo<select name="tipo">'
+    + '<option value="percentual">% de desconto</option>'
+    + '<option value="fixo">R$ de desconto</option></select></label>'
+    + '<label>Valor<input type="text" name="valor" inputmode="decimal" '
+    + 'required placeholder="Ex.: 10 ou 5,00"></label>'
+    + '<label>Validade (opcional)<input type="date" name="validade"></label>'
+    + '<label>Limite de usos (opcional)<input type="number" name="limite_usos" '
+    + 'min="1" placeholder="sem limite"></label>'
+    + '<button type="submit">Criar cupom</button></form>'
+    + (dados.cupons.length
+      ? '<div class="tabela-rola"><table style="margin-top:12px"><tr>'
+        + '<th>Código</th><th>Desconto</th><th>Validade</th><th>Usos</th>'
+        + '<th>Situação</th><th>Ações</th></tr>'
+        + linhasCupons + '</table></div>'
+      : '<p class="sub" style="margin:10px 0 0">Nenhum cupom criado ainda.</p>')
+    + '</div>';
+
+  const secAviso =
+    '<div class="plano"><h2>📣 Aviso pros compradores</h2>'
+    + '<p class="sub" style="margin:0">Texto que aparece no aplicativo de '
+    + 'quem assina (ex.: promoção, manutenção, recado). '
+    + (avisoCfg.exibido_agora
+      ? 'Agora está <b>aparecendo</b> no app.'
+      : 'Agora <b>não</b> está aparecendo (desligado, vazio ou vencido).')
+    + ' Salvou texto novo, o app mostra de novo.</p>'
+    + '<form method="POST" action="/admin/aviso" style="flex-direction:column;'
+    + 'align-items:stretch">'
+    + '<textarea name="texto" rows="3" maxlength="500" '
+    + 'placeholder="Ex.: Promoção de Natal: use o cupom NATAL10 e ganhe 10% de desconto!">'
+    + escaparHtml(avisoCfg.texto) + '</textarea>'
+    + '<div style="display:flex;flex-wrap:wrap;gap:14px;align-items:flex-end">'
+    + '<label class="check"><input type="checkbox" name="ativo" value="1"'
+    + (avisoCfg.ativo ? ' checked' : '') + '> Mostrar no aplicativo</label>'
+    + '<label>Validade (opcional)<input type="datetime-local" name="validade" '
+    + 'value="' + escaparHtml(avisoCfg.validade_texto) + '"></label>'
+    + '<button type="submit">Salvar aviso</button></div></form></div>';
+
+  const secAtualizacao =
+    '<div class="plano"><h2>🔄 Atualização do aplicativo</h2>'
     + '<p class="sub" style="margin:0">Versão mais nova hoje: <b>'
     + escaparHtml(dados.versao_app) + '</b> (código '
     + dados.versao_codigo_app + '). Quem estiver com versão antiga '
@@ -1394,55 +1551,10 @@ function paginaPainelAdmin(url, aviso) {
     + '<input type="url" name="link_download_app" required '
     + 'style="width:100%" value="'
     + escaparHtml(dados.link_download_app) + '"></label>'
-    + '<button type="submit">Salvar atualização</button></form></div>'
+    + '<button type="submit">Salvar atualização</button></form></div>';
 
-    // 📣 Aviso pros compradores
-    + '<div class="plano"><h2>📣 Aviso pros compradores</h2>'
-    + '<p class="sub" style="margin:0">Texto que aparece no aplicativo de '
-    + 'quem assina (ex.: promoção, manutenção, recado). '
-    + (avisoCfg.exibido_agora
-      ? 'Agora está <b>aparecendo</b> no app.'
-      : 'Agora <b>não</b> está aparecendo (desligado, vazio ou vencido).')
-    + ' Salvou texto novo, o app mostra de novo.</p>'
-    + '<form method="POST" action="/admin/aviso" style="flex-direction:column;'
-    + 'align-items:stretch">'
-    + '<textarea name="texto" rows="3" maxlength="500" '
-    + 'placeholder="Ex.: Promoção de Natal: use o cupom NATAL10 e ganhe 10% de desconto!">'
-    + escaparHtml(avisoCfg.texto) + '</textarea>'
-    + '<div style="display:flex;flex-wrap:wrap;gap:14px;align-items:flex-end">'
-    + '<label class="check"><input type="checkbox" name="ativo" value="1"'
-    + (avisoCfg.ativo ? ' checked' : '') + '> Mostrar no aplicativo</label>'
-    + '<label>Validade (opcional)<input type="datetime-local" name="validade" '
-    + 'value="' + escaparHtml(avisoCfg.validade_texto) + '"></label>'
-    + '<button type="submit">Salvar aviso</button></div></form></div>'
-
-    // 🏷️ Cupons
-    + '<div class="plano"><h2>🏷️ Cupons de desconto</h2>'
-    + '<p class="sub" style="margin:0">O comprador digita o código na hora '
-    + 'de pagar e o Pix já sai com desconto (mínimo R$ 1,00). Cada conta '
-    + 'usa o mesmo cupom uma vez só; o uso conta quando o pagamento é '
-    + 'aprovado.</p>'
-    + '<form method="POST" action="/admin/cupom/criar">'
-    + '<label>Código<input type="text" name="codigo" required maxlength="30" '
-    + 'placeholder="Ex.: NATAL10" style="text-transform:uppercase"></label>'
-    + '<label>Tipo<select name="tipo">'
-    + '<option value="percentual">% de desconto</option>'
-    + '<option value="fixo">R$ de desconto</option></select></label>'
-    + '<label>Valor<input type="text" name="valor" inputmode="decimal" '
-    + 'required placeholder="Ex.: 10 ou 5,00"></label>'
-    + '<label>Validade (opcional)<input type="date" name="validade"></label>'
-    + '<label>Limite de usos (opcional)<input type="number" name="limite_usos" '
-    + 'min="1" placeholder="sem limite"></label>'
-    + '<button type="submit">Criar cupom</button></form>'
-    + (dados.cupons.length
-      ? '<table style="margin-top:12px"><tr><th>Código</th><th>Desconto</th>'
-        + '<th>Validade</th><th>Usos</th><th>Situação</th><th>Ações</th></tr>'
-        + linhasCupons + '</table>'
-      : '<p class="sub" style="margin:10px 0 0">Nenhum cupom criado ainda.</p>')
-    + '</div>'
-
-    // 🔔 Aviso pro dono
-    + '<div class="plano"><h2>🔔 Aviso pro dono</h2>'
+  const secConfig =
+    '<div class="plano"><h2>🔔 Aviso pro dono</h2>'
     + '<p class="sub" style="margin:0">E-mail para você quando uma conta '
     + 'nova é criada e quando um pagamento é aprovado. '
     + (dados.notificacoes_dono_ativo
@@ -1453,59 +1565,48 @@ function paginaPainelAdmin(url, aviso) {
     + '<button class="sec" type="submit">'
     + (dados.notificacoes_dono_ativo ? 'Desligar avisos' : 'Ligar avisos')
     + '</button></form></div>'
+    + '<p class="rodape">Se o servidor reiniciar e apagar a lista (plano '
+    + 'grátis do Render), as contas voltam a aparecer conforme cada '
+    + 'comprador abre o aplicativo — mas histórico, cupons, aviso e '
+    + 'bloqueios se perdem junto com o arquivo.</p>';
 
-    // 📈 Gráfico de crescimento
-    + '<div class="plano"><h2>📈 Crescimento — contas novas por semana</h2>'
-    + '<p class="sub" style="margin:0">Últimas 8 semanas (a atual ainda '
-    + 'está correndo), pela data de cadastro.'
-    + (dados.grafico.sem_data
-      ? ' ' + dados.grafico.sem_data + ' conta(s) sem data de cadastro '
-        + 'ficaram fora do gráfico.'
-      : '')
-    + '</p><div class="grafico">' + barras + '</div></div>'
+  // Troca de secao sem recarregar; sem JavaScript, os links do menu
+  // recarregam a pagina ja na secao certa (?secao=).
+  const scriptMenu = '<script>(function(){'
+    + 'var links=document.querySelectorAll(".menu a[data-secao]");'
+    + 'function mostrar(id){'
+    + 'document.querySelectorAll(".secao").forEach(function(s){'
+    + 's.classList.toggle("ativa",s.id==="secao-"+id);});'
+    + 'links.forEach(function(a){'
+    + 'a.classList.toggle("ativa",a.getAttribute("data-secao")===id);});'
+    + 'try{history.replaceState(null,"","/admin?secao="+id);}catch(e){}'
+    + 'window.scrollTo(0,0);}'
+    + 'links.forEach(function(a){a.addEventListener("click",function(ev){'
+    + 'ev.preventDefault();mostrar(a.getAttribute("data-secao"));});});'
+    + '})();</script>';
 
-    // Contas + ações
-    + '<h2 style="font-size:18px;margin:18px 0 8px">👥 Contas</h2>'
-    + '<p class="sub" style="margin:0 0 10px">🎁 Dar dias estende o prazo '
-    + 'na hora (só adiciona). 🚫 Bloquear corta o acesso e impede o '
-    + 'pagamento até desbloquear; desbloquear volta com o prazo que tinha.</p>'
-    + '<form class="busca" method="GET" action="/admin">'
-    + '<input type="search" name="q" placeholder="Buscar por e-mail" value="'
-    + escaparHtml(url.searchParams.get('q') || '') + '">'
-    + '<select name="situacao">'
-    + opcao('', 'Todas as situações') + opcao('ativo', '✅ Ativos pagos')
-    + opcao('teste', '🎁 Teste grátis') + opcao('vencido', '⛔ Vencidos')
-    + opcao('bloqueado', '🚫 Bloqueadas')
-    + '</select><button type="submit">Buscar</button>'
-    + '<a class="botao sec" href="/admin">🔄 Atualizar</a></form>'
-    + '<p class="sub">Mostrando ' + lista.length + ' de ' + dados.totais.contas
-    + ' conta(s), ordenadas pelo vencimento (quem vence primeiro, no topo).</p>'
-    + (lista.length
-      ? '<table><tr><th>E-mail</th><th>Situação</th><th>Restam</th>'
-        + '<th>Vence em</th><th>Cadastro</th><th>Ações</th></tr>' + linhas + '</table>'
-      : '<p>Nenhuma conta encontrada com esse filtro.</p>')
-
-    // 🧾 Histórico de pagamentos
-    + '<div class="plano" style="margin-top:16px"><h2>🧾 Histórico de pagamentos</h2>'
-    + '<p class="sub" style="margin:0">Pix aprovados, mais recentes '
-    + 'primeiro (mostrando ' + dados.historico.length + ' de '
-    + dados.historico_total + '). Recebido neste mês: <b>'
-    + formatarReais(dados.recebido_mes_atual) + '</b> · mês anterior: <b>'
-    + formatarReais(dados.recebido_mes_anterior) + '</b>.</p>'
-    + '<div class="aviso" style="margin:10px 0 0">ℹ️ O histórico começa a '
-    + 'contar desta versão do servidor: pagamentos anteriores não aparecem aqui.</div>'
-    + (dados.historico.length
-      ? '<table style="margin-top:10px"><tr><th>Data/hora</th><th>Conta</th>'
-        + '<th>Valor</th><th>Dias</th><th>Cupom</th><th>Pagamento</th></tr>'
-        + linhasHistorico + '</table>'
-      : '<p class="sub" style="margin:10px 0 0">Nenhum pagamento registrado ainda.</p>')
-    + '</div>'
-    + '<p class="rodape">Atualizado agora. Se o servidor reiniciar e apagar '
-    + 'a lista (plano grátis do Render), as contas voltam a aparecer conforme '
-    + 'cada comprador abre o aplicativo — mas histórico, cupons, aviso e '
-    + 'bloqueios se perdem junto com o arquivo.</p>'
-    + '<form method="POST" action="/admin/sair">'
-    + '<button class="sec" type="submit">Sair do painel</button></form>');
+  return paginaAdmin('Painel do dono — D2STREAMING Clientes',
+    '<div class="layout">'
+    + '<aside class="lateral">'
+    + '<div class="marca">📊 Painel do dono</div>'
+    + '<div class="marca-sub">D2STREAMING Clientes</div>'
+    + '<nav class="menu">' + menu + '</nav>'
+    + '<form class="sair" method="POST" action="/admin/sair">'
+    + '<button class="sec" type="submit">Sair do painel</button></form>'
+    + '</aside>'
+    + '<main class="conteudo">'
+    + (aviso.ok ? '<div class="ok">' + escaparHtml(aviso.ok) + '</div>' : '')
+    + (aviso.erro ? '<div class="erro">' + escaparHtml(aviso.erro) + '</div>' : '')
+    + secao('visao', secVisao)
+    + secao('contas', secContas)
+    + secao('plano', secPlano)
+    + secao('pagamentos', secPagamentos)
+    + secao('cupons', secCupons)
+    + secao('aviso', secAviso)
+    + secao('atualizacao', secAtualizacao)
+    + secao('config', secConfig)
+    + '</main></div>'
+    + scriptMenu);
 }
 
 function readForm(req) {
@@ -1634,7 +1735,7 @@ const server = http.createServer(async (req, res) => {
         } else if (!Number.isFinite(diasT) || diasT < 0 || diasT > 90) {
           erro = 'Dias de teste inválidos: digite um número de 0 a 90.';
         }
-        if (erro) return sendHtml(res, 400, paginaPainelAdmin(url, { erro }));
+        if (erro) return sendHtml(res, 400, paginaPainelAdmin(url, { erro, secao: 'plano' }));
         db.config = Object.assign({}, db.config, {
           preco, dias_plano: diasP, dias_teste: diasT,
           alterado_em: Date.now(),
@@ -1643,6 +1744,7 @@ const server = http.createServer(async (req, res) => {
         console.log('Valor do plano alterado no painel: R$ '
           + preco.toFixed(2) + ' / ' + diasP + ' dias, teste ' + diasT + ' dias');
         return sendHtml(res, 200, paginaPainelAdmin(url, {
+          secao: 'plano',
           ok: '✅ Valor salvo: ' + formatarReais(preco) + ' por ' + diasP
             + ' dias, teste grátis de ' + diasT + ' dia(s). '
             + 'Já vale para os próximos Pix.',
@@ -1658,9 +1760,20 @@ const server = http.createServer(async (req, res) => {
             'Entre no painel para usar esta função.'));
         }
         const form = await readForm(req);
+        const SECAO_DA_ROTA = {
+          '/admin/conta/dias': 'contas',
+          '/admin/conta/bloquear': 'contas',
+          '/admin/notificacoes': 'config',
+          '/admin/cupom/criar': 'cupons',
+          '/admin/cupom/alternar': 'cupons',
+          '/admin/cupom/excluir': 'cupons',
+          '/admin/aviso': 'aviso',
+          '/admin/atualizacao': 'atualizacao',
+        };
         const responder = (ok, erro) => sendHtml(res, erro ? 400 : 200,
           paginaPainelAdmin(new URL('/admin', 'http://localhost'),
-            erro ? { erro } : { ok }));
+            erro ? { erro, secao: SECAO_DA_ROTA[url.pathname] }
+              : { ok, secao: SECAO_DA_ROTA[url.pathname] }));
 
         if (url.pathname === '/admin/conta/dias') {
           const email = normalizarEmail(form.email);
