@@ -1,5 +1,5 @@
 // D2STREAMING Clientes - servidor de licencas e assinatura Pix (Mercado Pago)
-// Node.js apenas com modulos nativos. Sem dependencias externas.
+// Modulos nativos + dependencia "pg" (so usada se DATABASE_URL existir).
 //
 // Variaveis de ambiente:
 //   PORT            porta HTTP (padrao 3000; Render/Railway definem sozinhos)
@@ -15,6 +15,15 @@
 //   ADMIN_SENHA     senha do painel do dono em /admin (quantos assinantes
 //                   tem, situacao de cada conta). Sem ela, o painel fica
 //                   bloqueado. Nunca coloque a senha neste arquivo.
+//   DATABASE_URL    (recomendado) connection string do PostgreSQL gratis
+//                   do Neon (neon.tech). Com ela, TODO o estado (contas,
+//                   licencas, config, cupons, historico, backups, aviso)
+//                   fica no banco externo e NAO some quando o Render
+//                   reinicia/apaga o disco: as contas aparecem direto no
+//                   painel, sempre. Sem ela, vale o arquivo licencas.json
+//                   local (disco temporario no plano gratis do Render).
+//                   A connection string e segredo: so na variavel do
+//                   Render, nunca neste arquivo nem na conversa.
 //   EMAIL_DONO      (opcional) e-mail que recebe os avisos do painel
 //                   (conta nova / pagamento aprovado). Sem ela, os avisos
 //                   vao para o EMAIL_REMETENTE.
@@ -171,24 +180,125 @@ const ADMIN_SENHA = (process.env.ADMIN_SENHA || '').trim();
 const EMAIL_DONO = (process.env.EMAIL_DONO || '').trim();
 const DIA_MS = 24 * 60 * 60 * 1000;
 const DB_FILE = path.join(__dirname, 'licencas.json');
+const DATABASE_URL = (process.env.DATABASE_URL || '').trim();
 
 // ---------- persistencia ----------
+// O estado inteiro fica no objeto `db`. Com DATABASE_URL (PostgreSQL do
+// Neon), ele e guardado numa tabela chave-valor JSONB (linha 'principal')
+// fora do Render, entao reinicio/redeploy nao apaga contas nem config:
+// o painel mostra todo mundo direto, sempre. Sem DATABASE_URL, vale o
+// arquivo licencas.json local, como antes (disco temporario no Render
+// gratis). Na primeira subida com banco vazio e licencas.json com dados,
+// o arquivo e importado pro banco automaticamente.
 let db = { licencas: {}, contas: {}, pagamentos_processados: [], pagamentos_teste: {} };
+let dbDoArquivo = false;
 try {
-  if (fs.existsSync(DB_FILE)) db = JSON.parse(fs.readFileSync(DB_FILE, 'utf8'));
+  if (fs.existsSync(DB_FILE)) {
+    db = JSON.parse(fs.readFileSync(DB_FILE, 'utf8'));
+    dbDoArquivo = true;
+  }
 } catch (e) { console.error('Erro lendo licencas.json:', e.message); }
-db.licencas = db.licencas || {};
-db.contas = db.contas || {}; // chave: e-mail em minusculas
-db.pagamentos_processados = db.pagamentos_processados || [];
-db.pagamentos_teste = db.pagamentos_teste || {};
-db.pagamentos_pendentes = db.pagamentos_pendentes || {};
-db.config = db.config || {};
-// v3.7 (painel do dono): historico, cupons, aviso e notificacoes.
-db.historico_pagamentos = Array.isArray(db.historico_pagamentos)
-  ? db.historico_pagamentos : [];
-db.cupons = db.cupons || {}; // chave: codigo em maiusculas
-db.aviso_compradores = db.aviso_compradores || {};
-db.notificacoes_dono = db.notificacoes_dono || {};
+function normalizarDb() {
+  db.licencas = db.licencas || {};
+  db.contas = db.contas || {}; // chave: e-mail em minusculas
+  db.pagamentos_processados = db.pagamentos_processados || [];
+  db.pagamentos_teste = db.pagamentos_teste || {};
+  db.pagamentos_pendentes = db.pagamentos_pendentes || {};
+  db.config = db.config || {};
+  // v3.7 (painel do dono): historico, cupons, aviso e notificacoes.
+  db.historico_pagamentos = Array.isArray(db.historico_pagamentos)
+    ? db.historico_pagamentos : [];
+  db.cupons = db.cupons || {}; // chave: codigo em maiusculas
+  db.aviso_compradores = db.aviso_compradores || {};
+  db.notificacoes_dono = db.notificacoes_dono || {};
+}
+normalizarDb();
+function dbTemDados() {
+  return Object.keys(db.contas).length > 0
+    || Object.keys(db.licencas).length > 0
+    || Object.keys(db.config).length > 0
+    || Object.keys(db.cupons).length > 0
+    || db.historico_pagamentos.length > 0;
+}
+
+// Banco externo (Neon/PostgreSQL). bancoEstado: 'sem-config' (sem
+// DATABASE_URL), 'ativo' (gravando no banco), 'erro' (DATABASE_URL
+// existe mas nao conectou/gravou; arquivo local segura as pontas e as
+// gravacoes continuam tentando o banco).
+let bancoEstado = DATABASE_URL ? 'erro' : 'sem-config';
+let poolBanco = null;
+if (DATABASE_URL) {
+  try {
+    const { Pool } = require('pg');
+    // Neon exige SSL; banco local de teste (localhost) nao usa.
+    let usarSsl = true;
+    try {
+      const u = new URL(DATABASE_URL);
+      if (u.hostname === 'localhost' || u.hostname === '127.0.0.1') {
+        usarSsl = /sslmode=(require|verify)/.test(u.search);
+      }
+    } catch (e) { /* URL estranha: mantem SSL */ }
+    poolBanco = new Pool({
+      connectionString: DATABASE_URL,
+      ssl: usarSsl ? { rejectUnauthorized: false } : false,
+      max: 3,
+      connectionTimeoutMillis: 15000,
+    });
+    poolBanco.on('error', (e) => console.error('Banco (pool):', e.message));
+  } catch (e) {
+    console.error('DATABASE_URL existe mas a dependencia pg nao esta '
+      + 'instalada (suba o package.json novo junto):', e.message);
+  }
+}
+const SQL_CRIAR_TABELA = 'CREATE TABLE IF NOT EXISTS d2_estado ('
+  + 'chave TEXT PRIMARY KEY, valor JSONB NOT NULL, '
+  + 'atualizado_em TIMESTAMPTZ NOT NULL DEFAULT now())';
+const SQL_LER = "SELECT valor FROM d2_estado WHERE chave = 'principal'";
+const SQL_GRAVAR = 'INSERT INTO d2_estado (chave, valor, atualizado_em) '
+  + "VALUES ('principal', $1::jsonb, now()) "
+  + 'ON CONFLICT (chave) DO UPDATE SET valor = EXCLUDED.valor, '
+  + 'atualizado_em = now()';
+
+// Carrega o estado do banco antes de abrir a porta. Retenta algumas
+// vezes (o Neon gratis "acorda" em segundos). Se nao conectar, o
+// servidor sobe com o arquivo local mesmo assim (nada quebra) e o
+// salvar() continua tentando gravar no banco a cada mudanca.
+async function carregarDoBanco() {
+  if (!poolBanco) return;
+  let ultimoErro = null;
+  for (let tentativa = 1; tentativa <= 4; tentativa++) {
+    try {
+      await poolBanco.query(SQL_CRIAR_TABELA);
+      const r = await poolBanco.query(SQL_LER);
+      if (r.rows.length > 0 && r.rows[0].valor
+          && typeof r.rows[0].valor === 'object') {
+        db = r.rows[0].valor;
+        normalizarDb();
+        console.log('Banco de dados: estado carregado do Neon ('
+          + Object.keys(db.contas).length + ' conta(s)).');
+      } else if (dbDoArquivo && dbTemDados()) {
+        await poolBanco.query(SQL_GRAVAR, [JSON.stringify(db)]);
+        console.log('Banco de dados: licencas.json importado pro Neon ('
+          + Object.keys(db.contas).length + ' conta(s)).');
+      } else {
+        await poolBanco.query(SQL_GRAVAR, [JSON.stringify(db)]);
+        console.log('Banco de dados: comecando vazio no Neon.');
+      }
+      bancoEstado = 'ativo';
+      return;
+    } catch (e) {
+      ultimoErro = e;
+      console.error('Banco de dados: tentativa ' + tentativa
+        + ' falhou:', e.message);
+      if (tentativa < 4) {
+        await new Promise((ok) => setTimeout(ok, tentativa * 2000));
+      }
+    }
+  }
+  console.error('Banco de dados: NAO conectou (' + (ultimoErro
+    && ultimoErro.message) + '). Subindo com o arquivo local; '
+    + 'confira a DATABASE_URL no Render.');
+}
 
 // ---------- valor do plano (editavel no painel /admin) ----------
 function precoAtual() {
@@ -253,15 +363,40 @@ function parseValorBR(texto) {
   return Number.isFinite(v) ? Math.round(v * 100) / 100 : null;
 }
 
+// Gravacoes serializadas: uma de cada vez, sempre com o estado mais
+// novo (mudancas durante a gravacao disparam outra em seguida), pra
+// nenhuma escrita concorrente perder dados. Grava no banco (se houver)
+// e tambem no arquivo local, que serve de reserva.
 let salvando = false, salvarPendente = false;
 function salvar() {
   if (salvando) { salvarPendente = true; return; }
   salvando = true;
-  const tmp = DB_FILE + '.tmp';
-  fs.writeFile(tmp, JSON.stringify(db, null, 2), (err) => {
-    if (!err) { try { fs.renameSync(tmp, DB_FILE); } catch (e) { console.error(e); } }
+  const foto = JSON.stringify(db);
+  const terminar = () => {
     salvando = false;
     if (salvarPendente) { salvarPendente = false; salvar(); }
+  };
+  const gravarArquivo = () => {
+    const tmp = DB_FILE + '.tmp';
+    fs.writeFile(tmp, foto, (err) => {
+      if (!err) {
+        try { fs.renameSync(tmp, DB_FILE); } catch (e) { console.error(e); }
+      }
+      terminar();
+    });
+  };
+  if (!poolBanco) { gravarArquivo(); return; }
+  poolBanco.query(SQL_GRAVAR, [foto]).then(() => {
+    if (bancoEstado !== 'ativo') {
+      bancoEstado = 'ativo';
+      console.log('Banco de dados: gravacao no Neon funcionando.');
+    }
+    gravarArquivo();
+  }).catch((e) => {
+    bancoEstado = 'erro';
+    console.error('Banco de dados: erro gravando (arquivo local '
+      + 'guardou):', e.message);
+    gravarArquivo();
   });
 }
 
@@ -1649,7 +1784,12 @@ const server = http.createServer(async (req, res) => {
         precoAtual().toFixed(2).replace('.', ',') + '/mes, ' + diasTeste() + ' dias gratis de teste.' +
         (MODO_TESTE ? ' <b>(MODO TESTE - Pix ficticio)</b>' : '') + '</p><p>Confirmacao por e-mail: ' +
         (EMAIL_CONFIGURADO ? 'ativa.' : 'ainda nao configurada.') +
-        '</p><p>Backup na nuvem: ativo.</p><p>Painel do dono (/admin): ' +
+        '</p><p>Backup na nuvem: ativo.</p><p>Banco de dados: ' +
+        (bancoEstado === 'ativo' ? 'ativo (contas guardadas fora do Render).'
+          : bancoEstado === 'erro'
+            ? 'configurado, mas com erro de conexao (usando arquivo local).'
+            : 'ainda nao configurado (contas no arquivo local).') +
+        '</p><p>Painel do dono (/admin): ' +
         (ADMIN_SENHA ? 'ativo.' : 'ainda nao configurado.') + '</p>');
       return;
     }
@@ -2408,11 +2548,14 @@ const server = http.createServer(async (req, res) => {
   }
 });
 
+carregarDoBanco().then(() => {
 server.listen(PORT, () => {
   console.log('Servidor D2STREAMING Clientes na porta ' + PORT +
     (MODO_TESTE ? ' (MODO TESTE - Pix ficticio)' : ' (producao, Mercado Pago)') +
     (EMAIL_CONFIGURADO ? ' | codigo por e-mail: Brevo configurado'
       : ' | codigo por e-mail: NAO configurado (BREVO_API_KEY/EMAIL_REMETENTE)')
     + (ADMIN_SENHA ? ' | painel /admin: ativo'
-      : ' | painel /admin: NAO configurado (ADMIN_SENHA)'));
+      : ' | painel /admin: NAO configurado (ADMIN_SENHA)')
+    + ' | banco de dados: ' + bancoEstado);
+});
 });
