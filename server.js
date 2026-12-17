@@ -15,6 +15,9 @@
 //   ADMIN_SENHA     senha do painel do dono em /admin (quantos assinantes
 //                   tem, situacao de cada conta). Sem ela, o painel fica
 //                   bloqueado. Nunca coloque a senha neste arquivo.
+//   EMAIL_DONO      (opcional) e-mail que recebe os avisos do painel
+//                   (conta nova / pagamento aprovado). Sem ela, os avisos
+//                   vao para o EMAIL_REMETENTE.
 //
 // MODO TESTE: se MP_ACCESS_TOKEN estiver vazio ou comecar com "TEST-", o /pagar
 // gera um Pix FICTICIO (marcado como teste) e o /webhook aprova esse pagamento
@@ -70,6 +73,38 @@
 // com as contas (a sessao/comprovante recria a conta, mas nao o backup);
 // o app reenvia sozinho na proxima alteracao/abertura.
 //
+// FUNCOES DO PAINEL DO DONO (v3.7): no /admin o dono pode dar dias de
+// presente (+7/+30/quantidade digitada, so adicionar, 1 a 366) e
+// bloquear/desbloquear contas (conta.bloqueada; o status vira
+// "bloqueado", o login continua respondendo 200 com sessao valida para o
+// app mostrar a tela de bloqueio, e o /pagar recusa com 403
+// conta_bloqueada sem gerar Pix). Toda resposta de status leva tambem
+// "bloqueada" (true/false) e "aviso" ({id, texto} ou null): o aviso aos
+// compradores e escrito no painel, com ligar/desligar e validade
+// opcional; o id muda a cada salvamento (hash do texto + hora da
+// edicao), para o app mostrar de novo quando o texto mudar. O painel
+// tem ainda: historico de pagamentos aprovados (registrado no webhook,
+// idempotente, com total do mes atual/anterior; so conta desta versao
+// em diante), aviso por e-mail pro dono em conta nova e pagamento
+// aprovado (Brevo; EMAIL_DONO ou EMAIL_REMETENTE; liga/desliga no
+// painel, padrao ligado; falha nunca quebra cadastro/pagamento),
+// grafico de contas novas por semana (ultimas 8 semanas, barras
+// HTML/CSS) e cupons de desconto (% ou valor fixo, validade e limite
+// de usos opcionais, ativo/inativo). O /pagar aceita "cupom": valido
+// gera Pix com desconto (minimo R$ 1,00) e devolve valor /
+// valor_original / desconto / cupom; invalido/expirado/inativo/
+// esgotado/ja usado pela conta recusa 400 cupom_invalido SEM gerar
+// Pix. O uso do cupom so conta quando o pagamento e APROVADO
+// (webhook); Pix gerados e ainda nao pagos contam como reserva para o
+// limite (por referencia diferente), para gerar varios Pix nao furar
+// o limite de forma grosseira. Limitacao conhecida: se a mesma conta
+// gerar dois Pix com o mesmo cupom e pagar OS DOIS, os dois dao
+// desconto (pagou duas vezes, recebe os dias duas vezes). Tudo fica no
+// licencas.json (historico_pagamentos, cupons, aviso_compradores,
+// notificacoes_dono): se o arquivo for apagado (plano gratis do
+// Render), historico/cupons/aviso/bloqueios somem junto com as contas
+// (a sessao/comprovante recria a conta, mas nao essas coisas).
+//
 // VALOR DO PLANO NO PAINEL (v3.6): no /admin o dono altera o preco mensal
 // (e os dias do plano/teste). A configuracao fica em db.config, no mesmo
 // licencas.json, e vale na hora: novos Pix, pagina inicial e receita
@@ -99,6 +134,7 @@ const BREVO_API_KEY = (process.env.BREVO_API_KEY || '').trim();
 const EMAIL_REMETENTE = (process.env.EMAIL_REMETENTE || '').trim();
 const EMAIL_CONFIGURADO = !!(BREVO_API_KEY && EMAIL_REMETENTE);
 const ADMIN_SENHA = (process.env.ADMIN_SENHA || '').trim();
+const EMAIL_DONO = (process.env.EMAIL_DONO || '').trim();
 const DIA_MS = 24 * 60 * 60 * 1000;
 const DB_FILE = path.join(__dirname, 'licencas.json');
 
@@ -113,6 +149,12 @@ db.pagamentos_processados = db.pagamentos_processados || [];
 db.pagamentos_teste = db.pagamentos_teste || {};
 db.pagamentos_pendentes = db.pagamentos_pendentes || {};
 db.config = db.config || {};
+// v3.7 (painel do dono): historico, cupons, aviso e notificacoes.
+db.historico_pagamentos = Array.isArray(db.historico_pagamentos)
+  ? db.historico_pagamentos : [];
+db.cupons = db.cupons || {}; // chave: codigo em maiusculas
+db.aviso_compradores = db.aviso_compradores || {};
+db.notificacoes_dono = db.notificacoes_dono || {};
 
 // ---------- valor do plano (editavel no painel /admin) ----------
 function precoAtual() {
@@ -427,6 +469,108 @@ function enviarEmailBrevo(para, assunto, texto) {
   });
 }
 
+// ---------- aviso aos compradores + aviso pro dono (v3.7) ----------
+// Aviso escrito pelo dono no painel. Devolve {id, texto} ou null
+// (desligado, vazio ou vencido). O id muda a cada salvamento no painel,
+// para o app mostrar o aviso de novo quando o texto mudar.
+function avisoAtual() {
+  const a = db.aviso_compradores || {};
+  const texto = String(a.texto || '').trim();
+  if (!a.ativo || !texto) return null;
+  if (a.validade && a.validade <= Date.now()) return null;
+  const id = crypto.createHash('sha256')
+    .update(texto + '|' + (a.atualizado_em || 0)).digest('hex').slice(0, 16);
+  return { id, texto };
+}
+
+function notificacoesDonoAtivas() {
+  // Padrao ligado: so desliga se o dono desligar no painel.
+  return !(db.notificacoes_dono && db.notificacoes_dono.ativo === false);
+}
+
+// Aviso por e-mail pro dono (conta nova / pagamento aprovado).
+// Fire-and-forget: falha de envio NUNCA quebra cadastro nem pagamento.
+function notificarDono(assunto, texto) {
+  try {
+    if (!notificacoesDonoAtivas()) return;
+    const destino = EMAIL_DONO || EMAIL_REMETENTE;
+    if (!EMAIL_CONFIGURADO) {
+      // Modo teste local (sem Brevo): loga no console em vez de enviar.
+      console.log('[MODO TESTE] Aviso pro dono'
+        + (destino ? ' (' + destino + ')' : '') + ': ' + assunto + ' - ' + texto);
+      return;
+    }
+    enviarEmailBrevo(destino, assunto, texto).catch((e) => {
+      console.error('Erro no aviso pro dono:', e.message);
+    });
+  } catch (e) {
+    console.error('Erro no aviso pro dono:', e.message);
+  }
+}
+
+// ---------- cupons de desconto (v3.7) ----------
+function normalizarCupom(codigo) {
+  return String(codigo || '').trim().toUpperCase();
+}
+
+// Pix gerados com cupom e ainda nao pagos contam como reserva para o
+// limite de usos (referencias diferentes da atual), para gerar varios
+// Pix nao furar o limite de forma grosseira. Reserva velha (mais de
+// 7 dias) nao conta mais.
+function reservasCupom(codigo, referenciaAtual) {
+  const limite = Date.now() - 7 * DIA_MS;
+  const refs = new Set();
+  const olhar = (reg, ref) => {
+    if (reg && reg.cupom === codigo && ref && ref !== referenciaAtual
+        && (reg.criado_em || 0) > limite) refs.add(ref);
+  };
+  for (const id of Object.keys(db.pagamentos_pendentes)) {
+    olhar(db.pagamentos_pendentes[id], db.pagamentos_pendentes[id].referencia);
+  }
+  for (const id of Object.keys(db.pagamentos_teste)) {
+    if (db.pagamentos_processados.includes(String(id))) continue;
+    olhar(db.pagamentos_teste[id], db.pagamentos_teste[id].device_id);
+  }
+  return refs.size;
+}
+
+// Valida o cupom para esta referencia/conta. Devolve null se nao veio
+// cupom, {cupom, valor_final, desconto} se valido, ou {mensagem} com o
+// motivo da recusa (pt-BR, para mostrar no app).
+function validarCupom(codigoBruto, referencia, emailConta) {
+  const codigo = normalizarCupom(codigoBruto);
+  if (!codigo) return null;
+  const cupom = db.cupons[codigo];
+  if (!cupom) {
+    return { mensagem: 'Cupom inválido. Confira o código e tente de novo.' };
+  }
+  if (!cupom.ativo) {
+    return { mensagem: 'Este cupom não está ativo. Confira o código ou fale com o suporte.' };
+  }
+  if (cupom.validade && cupom.validade <= Date.now()) {
+    return { mensagem: 'Este cupom já venceu. Confira o código ou fale com o suporte.' };
+  }
+  const usos = Array.isArray(cupom.usos) ? cupom.usos : [];
+  const jaUsou = usos.some((u) => u.referencia === referencia
+    || (emailConta && u.conta_email === emailConta));
+  if (jaUsou) {
+    return { mensagem: 'Você já usou este cupom. Ele vale uma vez por conta.' };
+  }
+  if (cupom.limite_usos && usos.length + reservasCupom(codigo, referencia)
+      >= cupom.limite_usos) {
+    return { mensagem: 'Este cupom já esgotou (limite de usos atingido).' };
+  }
+  const preco = precoAtual();
+  let descontoBruto = cupom.tipo === 'percentual'
+    ? preco * (parseFloat(cupom.valor) || 0) / 100
+    : (parseFloat(cupom.valor) || 0);
+  // Minimo de R$ 1,00 no Pix (se o preco ja for <= R$ 1, nao mexe).
+  let valorFinal = preco <= 1 ? preco : Math.max(1, preco - descontoBruto);
+  valorFinal = Math.round(valorFinal * 100) / 100;
+  const desconto = Math.round((preco - valorFinal) * 100) / 100;
+  return { cupom, valor_final: valorFinal, desconto };
+}
+
 // Migra/funde a licenca do aparelho na conta (vale a maior validade, sem
 // perder dias) e vincula o aparelho a conta. So funde se o aparelho ainda
 // nao estiver vinculado a OUTRA conta.
@@ -453,14 +597,26 @@ function vincularAparelho(conta, deviceId, licencaToken) {
 }
 
 // ---------- licencas ----------
-function statusDe(expiraEm, pagou, licencaToken, extra) {
+function statusDe(expiraEm, pagou, licencaToken, extra, bloqueada) {
   const agora = Date.now();
   const base = Object.assign({
     expira_em: expiraEm ? new Date(expiraEm).toISOString() : null,
     licenca_token: licencaToken,
     // Valor atual do plano: o app mostra sem precisar atualizar.
     preco: precoAtual(), dias_plano: diasPlano(), dias_teste: diasTeste(),
+    // v3.7: bloqueio da conta e aviso do dono (contrato com o app).
+    bloqueada: !!bloqueada,
+    aviso: avisoAtual(),
   }, extra || {});
+  if (bloqueada) {
+    // Conta bloqueada pelo dono: status proprio (app antigo cai na tela
+    // de bloqueio/vencido), validade preservada para o desbloqueio.
+    return Object.assign(base, {
+      status: 'bloqueado',
+      dias_restantes: (expiraEm && expiraEm > agora)
+        ? Math.ceil((expiraEm - agora) / DIA_MS) : 0,
+    });
+  }
   if (expiraEm && expiraEm > agora) {
     return Object.assign(base, {
       status: pagou ? 'ativo' : 'teste',
@@ -472,7 +628,13 @@ function statusDe(expiraEm, pagou, licencaToken, extra) {
 }
 
 function statusLicenca(lic) {
-  if (!lic) return { status: 'novo', expira_em: null, dias_restantes: 0 };
+  if (!lic) {
+    return {
+      status: 'novo', expira_em: null, dias_restantes: 0,
+      preco: precoAtual(), dias_plano: diasPlano(), dias_teste: diasTeste(),
+      bloqueada: false, aviso: avisoAtual(),
+    };
+  }
   // Aparelho vinculado a uma conta: a validade que vale e a da conta.
   if (lic.conta_email && db.contas[lic.conta_email]) {
     return statusConta(db.contas[lic.conta_email]);
@@ -483,7 +645,7 @@ function statusLicenca(lic) {
 function statusConta(conta) {
   return statusDe(conta.expira_em, conta.pagou, assinarLicencaConta(conta), {
     conta: true, email: conta.email,
-  });
+  }, !!conta.bloqueada);
 }
 
 function estenderLicenca(deviceId, dias) {
@@ -548,27 +710,34 @@ function mpRequest(method, caminho, body, extraHeaders) {
   });
 }
 
-async function criarPagamentoPix(referencia, emailPagador) {
+// cupomInfo (opcional, ja validado): {cupom, valor_final, desconto}.
+async function criarPagamentoPix(referencia, emailPagador, cupomInfo) {
   const preco = precoAtual();
+  const valor = cupomInfo ? cupomInfo.valor_final : preco;
   const dias = diasPlano();
+  const extraCupom = cupomInfo ? {
+    valor_original: preco, desconto: cupomInfo.desconto,
+    cupom: cupomInfo.cupom.codigo,
+  } : {};
   if (MODO_TESTE) {
     const id = 'teste-' + crypto.randomUUID();
-    db.pagamentos_teste[id] = {
-      device_id: referencia, valor: preco, dias, criado_em: Date.now(),
-    };
+    db.pagamentos_teste[id] = Object.assign({
+      device_id: referencia, valor, dias, criado_em: Date.now(),
+    }, extraCupom);
     salvar();
-    return {
+    return Object.assign({
       payment_id: id,
       qr_code: 'PIX-FICTICIO-DE-TESTE-' + id,
       qr_code_base64: '',
       teste: true,
-      valor: preco,
+      valor,
       dias_plano: dias,
-    };
+    }, extraCupom);
   }
   const body = {
-    transaction_amount: preco,
-    description: 'D2STREAMING Clientes - assinatura mensal',
+    transaction_amount: valor,
+    description: 'D2STREAMING Clientes - assinatura mensal'
+      + (cupomInfo ? ' (cupom ' + cupomInfo.cupom.codigo + ')' : ''),
     payment_method_id: 'pix',
     external_reference: referencia,
     payer: { email: emailPagador || 'cliente@d2streaming.app' },
@@ -583,9 +752,9 @@ async function criarPagamentoPix(referencia, emailPagador) {
   const tx = (r.json.point_of_interaction || {}).transaction_data || {};
   // Guarda o valor/dias deste Pix: se o dono mudar o preco depois de
   // gerar o QR, quem pagar o valor antigo ainda renova normalmente.
-  db.pagamentos_pendentes[String(r.json.id)] = {
-    referencia, valor: preco, dias, criado_em: Date.now(),
-  };
+  db.pagamentos_pendentes[String(r.json.id)] = Object.assign({
+    referencia, valor, dias, criado_em: Date.now(),
+  }, extraCupom);
   // Limpa pendentes velhos (mais de 30 dias) para o arquivo nao crescer.
   const limite = Date.now() - 30 * DIA_MS;
   for (const id of Object.keys(db.pagamentos_pendentes)) {
@@ -594,14 +763,14 @@ async function criarPagamentoPix(referencia, emailPagador) {
     }
   }
   salvar();
-  return {
+  return Object.assign({
     payment_id: String(r.json.id),
     qr_code: tx.qr_code || '',
     qr_code_base64: tx.qr_code_base64 || '',
     teste: false,
-    valor: preco,
+    valor,
     dias_plano: dias,
-  };
+  }, extraCupom);
 }
 
 async function processarPagamento(paymentId) {
@@ -609,12 +778,13 @@ async function processarPagamento(paymentId) {
   if (db.pagamentos_processados.includes(String(paymentId))) return false;
 
   let referencia = null, valor = 0, aprovado = false, dias = null;
-  let valorEsperado = null;
+  let valorEsperado = null, cupomCodigo = null;
   if (MODO_TESTE && db.pagamentos_teste[paymentId]) {
     referencia = db.pagamentos_teste[paymentId].device_id;
     valor = db.pagamentos_teste[paymentId].valor;
     valorEsperado = valor; // valor da epoca em que o Pix foi gerado
     dias = db.pagamentos_teste[paymentId].dias || null;
+    cupomCodigo = db.pagamentos_teste[paymentId].cupom || null;
     aprovado = true;
   } else {
     if (MODO_TESTE) return false; // id desconhecido em modo teste
@@ -631,20 +801,56 @@ async function processarPagamento(paymentId) {
     valorEsperado = pendente ? pendente.valor : precoAtual();
   }
   if (pendente && pendente.dias) dias = pendente.dias;
+  if (pendente && pendente.cupom) cupomCodigo = pendente.cupom;
   if (valor + 0.001 < valorEsperado) {
     console.warn('Pagamento', paymentId, 'com valor menor que o esperado:', valor);
     return false;
   }
   db.pagamentos_processados.push(String(paymentId));
   delete db.pagamentos_pendentes[String(paymentId)];
+  const diasConcedidos = dias || diasPlano();
+  let emailConta = null;
   if (String(referencia).startsWith('conta:')) {
     const conta = contaPorId(String(referencia).slice('conta:'.length));
-    if (conta) estenderLicencaConta(conta, dias);
+    if (conta) { emailConta = conta.email; estenderLicencaConta(conta, dias); }
     else console.warn('Pagamento', paymentId, 'para conta desconhecida:', referencia);
   } else {
+    const lic = db.licencas[referencia];
+    if (lic && lic.conta_email) emailConta = lic.conta_email;
     estenderLicenca(referencia, dias);
   }
+  // v3.7: historico de pagamentos (idempotente pelo payment_id: webhook
+  // repetido ja caiu no pagamentos_processados la em cima).
+  if (!db.historico_pagamentos.some((h) => h.payment_id === String(paymentId))) {
+    const agora = Date.now();
+    db.historico_pagamentos.push({
+      payment_id: String(paymentId),
+      data: new Date(agora).toISOString(),
+      timestamp: agora,
+      email: emailConta,
+      referencia: String(referencia),
+      valor: Math.round(valor * 100) / 100,
+      dias: diasConcedidos,
+      cupom: cupomCodigo || null,
+    });
+  }
+  // v3.7: o uso do cupom so conta agora, com o pagamento aprovado.
+  if (cupomCodigo && db.cupons[cupomCodigo]) {
+    const cupom = db.cupons[cupomCodigo];
+    cupom.usos = Array.isArray(cupom.usos) ? cupom.usos : [];
+    if (!cupom.usos.some((u) => u.payment_id === String(paymentId))) {
+      cupom.usos.push({
+        conta_email: emailConta, referencia: String(referencia),
+        payment_id: String(paymentId), usado_em: Date.now(),
+      });
+    }
+  }
+  salvar();
   console.log('Pagamento aprovado', paymentId, '-> licenca estendida para', referencia);
+  notificarDono('💰 Pagamento aprovado — D2STREAMING Clientes',
+    'Pagamento Pix aprovado de ' + formatarReais(valor) + ' (' + diasConcedidos
+    + ' dias) para ' + (emailConta || ('aparelho ' + referencia))
+    + (cupomCodigo ? ' com o cupom ' + cupomCodigo : '') + '.');
   return true;
 }
 
@@ -724,15 +930,52 @@ function formatarReais(valor) {
 
 // Dados do painel: SO assinatura (e-mail, situacao, prazos). Nunca senha,
 // token, chave ou backup de clientes.
+function formatarDataHora(ms) {
+  if (!ms) return '-';
+  const d = new Date(ms);
+  const hh = String(d.getHours()).padStart(2, '0');
+  const mi = String(d.getMinutes()).padStart(2, '0');
+  return formatarData(ms) + ' ' + hh + ':' + mi;
+}
+
+// Contas novas por semana, ultimas 8 semanas (semana de segunda a
+// domingo; a atual e parcial). Contas sem data de cadastro ficam de
+// fora e sao contadas em sem_data para a nota no painel.
+function graficoCrescimento() {
+  const agora = new Date();
+  const segunda = new Date(agora.getFullYear(), agora.getMonth(), agora.getDate());
+  const diaSemana = (segunda.getDay() + 6) % 7; // 0 = segunda
+  segunda.setDate(segunda.getDate() - diaSemana);
+  const semanas = [];
+  for (let i = 7; i >= 0; i--) {
+    const ini = new Date(segunda);
+    ini.setDate(ini.getDate() - i * 7);
+    semanas.push({
+      inicio: ini.getTime(), fim: ini.getTime() + 7 * DIA_MS, contas: 0,
+    });
+  }
+  let semData = 0;
+  for (const email of Object.keys(db.contas)) {
+    const criado = db.contas[email].criado_em;
+    if (!criado) { semData++; continue; }
+    for (const sem of semanas) {
+      if (criado >= sem.inicio && criado < sem.fim) { sem.contas++; break; }
+    }
+  }
+  return { semanas, sem_data: semData };
+}
+
 function dadosAdmin() {
   const agora = Date.now();
   const contas = Object.keys(db.contas).map((email) => {
     const conta = db.contas[email];
     const expira = conta.expira_em || 0;
-    const situacao = expira > agora ? (conta.pagou ? 'ativo' : 'teste') : 'vencido';
+    const situacao = conta.bloqueada ? 'bloqueado'
+      : (expira > agora ? (conta.pagou ? 'ativo' : 'teste') : 'vencido');
     return {
       email: conta.email || email,
       situacao,
+      bloqueada: !!conta.bloqueada,
       dias_restantes: expira > agora ? Math.ceil((expira - agora) / DIA_MS) : 0,
       expira_em: expira || null,
       criado_em: conta.criado_em || null,
@@ -743,7 +986,32 @@ function dadosAdmin() {
     teste: contas.filter((c) => c.situacao === 'teste').length,
     ativos: contas.filter((c) => c.situacao === 'ativo').length,
     vencidos: contas.filter((c) => c.situacao === 'vencido').length,
+    bloqueadas: contas.filter((c) => c.situacao === 'bloqueado').length,
   };
+  // Historico de pagamentos (v3.7): mais recentes primeiro, exibicao
+  // limitada; totais do mes atual e do mes anterior pelo relogio do
+  // servidor.
+  const historico = (db.historico_pagamentos || []).slice()
+    .sort((a, b) => (b.timestamp || 0) - (a.timestamp || 0));
+  const hoje = new Date();
+  const somaMes = (ano, mes) => Math.round(historico
+    .filter((h) => {
+      const d = new Date(h.timestamp || h.data);
+      return d.getFullYear() === ano && d.getMonth() === mes;
+    })
+    .reduce((acc, h) => acc + (parseFloat(h.valor) || 0), 0) * 100) / 100;
+  const mesAnterior = new Date(hoje.getFullYear(), hoje.getMonth() - 1, 1);
+  const cupons = Object.keys(db.cupons).map((codigo) => {
+    const c = db.cupons[codigo];
+    return {
+      codigo: c.codigo || codigo, tipo: c.tipo, valor: c.valor,
+      validade: c.validade || null, validade_data: c.validade_data || null,
+      limite_usos: c.limite_usos || null, ativo: !!c.ativo,
+      usos_feitos: Array.isArray(c.usos) ? c.usos.length : 0,
+      criado_em: c.criado_em || null,
+    };
+  }).sort((a, b) => (b.criado_em || 0) - (a.criado_em || 0));
+  const avisoCfg = db.aviso_compradores || {};
   return {
     totais,
     preco: precoAtual(),
@@ -752,6 +1020,20 @@ function dadosAdmin() {
     // Estimativa pelos prazos (ativos pagos x preco), nao extrato.
     receita_estimada_mes: totais.ativos * precoAtual(),
     contas,
+    historico: historico.slice(0, 100),
+    historico_total: historico.length,
+    recebido_mes_atual: somaMes(hoje.getFullYear(), hoje.getMonth()),
+    recebido_mes_anterior: somaMes(mesAnterior.getFullYear(), mesAnterior.getMonth()),
+    cupons,
+    aviso_compradores: {
+      texto: avisoCfg.texto || '', ativo: !!avisoCfg.ativo,
+      validade: avisoCfg.validade || null,
+      validade_texto: avisoCfg.validade_texto || '',
+      atualizado_em: avisoCfg.atualizado_em || null,
+      exibido_agora: !!avisoAtual(),
+    },
+    notificacoes_dono_ativo: notificacoesDonoAtivas(),
+    grafico: graficoCrescimento(),
     gerado_em: agora,
   };
 }
@@ -800,6 +1082,28 @@ const ADMIN_CSS = '<style>'
   + '.login{max-width:360px;margin:8vh auto 0}'
   + '.login input{width:100%;box-sizing:border-box;margin-bottom:10px}'
   + '.login button{width:100%}'
+  + '.selo.bloqueado{background:#3b0764;color:#d8b4fe}'
+  + '.acoes{display:flex;flex-wrap:wrap;gap:6px;align-items:center}'
+  + '.acoes form{display:inline-flex;gap:4px;align-items:center;margin:0}'
+  + 'button.mini{font-size:13px;padding:6px 10px}'
+  + 'button.perigo{background:#8a2447}'
+  + '.acoes input[type=number]{width:64px;padding:6px;font-size:14px}'
+  + 'textarea{width:100%;box-sizing:border-box;font-size:16px;padding:10px;'
+  + 'border-radius:10px;border:1px solid #4a2b3d;background:#241a21;color:#fff;'
+  + 'font-family:Arial,sans-serif}'
+  + '.plano label.check{flex-direction:row;align-items:center;gap:8px;'
+  + 'font-size:15px;color:#f5eef2}'
+  + '.plano input[type=checkbox]{width:20px;height:20px}'
+  + '.grafico{display:flex;align-items:flex-end;gap:8px;height:150px;'
+  + 'margin-top:12px}'
+  + '.grafico .col{flex:1;display:flex;flex-direction:column;'
+  + 'align-items:center;justify-content:flex-end;height:100%}'
+  + '.grafico .barra{width:100%;max-width:44px;background:#ff4da6;'
+  + 'border-radius:6px 6px 0 0;min-height:2px}'
+  + '.grafico .valor{font-weight:bold;font-size:14px;margin-bottom:4px}'
+  + '.grafico .rotulo{font-size:11px;color:#c9b8c4;margin-top:4px;'
+  + 'text-align:center}'
+  + '.pequeno{font-size:12px;color:#c9b8c4}'
   + '</style>';
 
 function paginaAdmin(titulo, corpo) {
@@ -838,14 +1142,95 @@ function paginaPainelAdmin(url, aviso) {
   const lista = dados.contas.filter((c) =>
     (!q || c.email.toLowerCase().includes(q))
     && (!situacao || c.situacao === situacao));
-  const rotulo = { ativo: '✅ Ativo pago', teste: '🎁 Teste grátis', vencido: '⛔ Vencido' };
+  const rotulo = {
+    ativo: '✅ Ativo pago', teste: '🎁 Teste grátis',
+    vencido: '⛔ Vencido', bloqueado: '🚫 Bloqueada',
+  };
+  // Acoes por conta (v3.7): dar dias (+7/+30/digitado) e bloquear.
+  const acoesConta = (c) => {
+    const emailOculto = '<input type="hidden" name="email" value="'
+      + escaparHtml(c.email) + '">';
+    const botaoDias = (dias, texto) => '<form method="POST" '
+      + 'action="/admin/conta/dias">' + emailOculto
+      + '<input type="hidden" name="dias" value="' + dias + '">'
+      + '<button class="mini sec" type="submit">' + texto + '</button></form>';
+    return '<div class="acoes">'
+      + botaoDias(7, '🎁 +7') + botaoDias(30, '🎁 +30')
+      + '<form method="POST" action="/admin/conta/dias">' + emailOculto
+      + '<input type="number" name="dias" min="1" max="366" '
+      + 'placeholder="dias" required>'
+      + '<button class="mini sec" type="submit">Dar dias</button></form>'
+      + (c.bloqueada
+        ? '<form method="POST" action="/admin/conta/bloquear" '
+          + 'onsubmit="return confirm(\'Desbloquear esta conta? '
+          + 'Ela volta com o prazo que tinha.\')">' + emailOculto
+          + '<input type="hidden" name="acao" value="desbloquear">'
+          + '<button class="mini" type="submit">🔓 Desbloquear</button></form>'
+        : '<form method="POST" action="/admin/conta/bloquear" '
+          + 'onsubmit="return confirm(\'Bloquear esta conta? A pessoa perde '
+          + 'o acesso na hora e nao consegue pagar ate voce desbloquear.\')">'
+          + emailOculto
+          + '<input type="hidden" name="acao" value="bloquear">'
+          + '<button class="mini perigo" type="submit">🚫 Bloquear</button></form>')
+      + '</div>';
+  };
   const linhas = lista.map((c) => '<tr><td>' + escaparHtml(c.email) + '</td>'
     + '<td><span class="selo ' + c.situacao + '">' + rotulo[c.situacao] + '</span></td>'
     + '<td>' + (c.situacao === 'vencido' ? '-' : c.dias_restantes + ' dia(s)') + '</td>'
     + '<td>' + formatarData(c.expira_em) + '</td>'
-    + '<td>' + formatarData(c.criado_em) + '</td></tr>').join('');
+    + '<td>' + formatarData(c.criado_em) + '</td>'
+    + '<td>' + acoesConta(c) + '</td></tr>').join('');
   const opcao = (valor, texto) => '<option value="' + valor + '"'
     + (situacao === valor ? ' selected' : '') + '>' + texto + '</option>';
+
+  // Grafico de crescimento: barras HTML/CSS, ultimas 8 semanas.
+  const maxGrafico = Math.max(1, ...dados.grafico.semanas.map((sem) => sem.contas));
+  const barras = dados.grafico.semanas.map((sem) => {
+    const altura = Math.round(sem.contas / maxGrafico * 100);
+    const d = new Date(sem.inicio);
+    const rot = String(d.getDate()).padStart(2, '0') + '/'
+      + String(d.getMonth() + 1).padStart(2, '0');
+    return '<div class="col"><div class="valor">' + sem.contas + '</div>'
+      + '<div class="barra" style="height:' + altura + '%"></div>'
+      + '<div class="rotulo">sem. ' + rot + '</div></div>';
+  }).join('');
+
+  // Historico de pagamentos (mais recentes primeiro).
+  const linhasHistorico = dados.historico.map((h) => '<tr>'
+    + '<td>' + formatarDataHora(h.timestamp) + '</td>'
+    + '<td>' + escaparHtml(h.email || ('aparelho ' + (h.referencia || '-'))) + '</td>'
+    + '<td>' + formatarReais(parseFloat(h.valor) || 0) + '</td>'
+    + '<td>' + (h.dias || '-') + ' dia(s)</td>'
+    + '<td>' + (h.cupom ? escaparHtml(h.cupom) : '-') + '</td>'
+    + '<td class="pequeno">' + escaparHtml(h.payment_id) + '</td></tr>').join('');
+
+  // Cupons.
+  const linhasCupons = dados.cupons.map((c) => {
+    const desconto = c.tipo === 'percentual'
+      ? (String(c.valor).replace('.', ',') + '% de desconto')
+      : (formatarReais(parseFloat(c.valor) || 0) + ' de desconto');
+    const codigoOculto = '<input type="hidden" name="codigo" value="'
+      + escaparHtml(c.codigo) + '">';
+    return '<tr><td><b>' + escaparHtml(c.codigo) + '</b></td>'
+      + '<td>' + desconto + '</td>'
+      + '<td>' + (c.validade_data
+        ? formatarData(c.validade) : 'sem validade') + '</td>'
+      + '<td>' + c.usos_feitos + (c.limite_usos ? ' / ' + c.limite_usos : '')
+      + ' uso(s)</td>'
+      + '<td><span class="selo ' + (c.ativo ? 'ativo' : 'vencido') + '">'
+      + (c.ativo ? '✅ Ativo' : '⛔ Inativo') + '</span></td>'
+      + '<td><div class="acoes">'
+      + '<form method="POST" action="/admin/cupom/alternar">' + codigoOculto
+      + '<button class="mini sec" type="submit">'
+      + (c.ativo ? 'Desativar' : 'Ativar') + '</button></form>'
+      + '<form method="POST" action="/admin/cupom/excluir" '
+      + 'onsubmit="return confirm(\'Excluir este cupom de vez? '
+      + 'Quem ja usou nao perde os dias.\')">' + codigoOculto
+      + '<button class="mini perigo" type="submit">Excluir</button></form>'
+      + '</div></td></tr>';
+  }).join('');
+
+  const avisoCfg = dados.aviso_compradores;
   return paginaAdmin('Painel do dono — D2STREAMING Clientes',
     '<h1>📊 Painel do dono</h1>'
     + '<p class="sub">D2STREAMING Clientes — seus assinantes do aplicativo</p>'
@@ -858,9 +1243,15 @@ function paginaPainelAdmin(url, aviso) {
     + '<div class="r">🎁 em teste grátis</div></div>'
     + '<div class="cartao"><div class="n">' + dados.totais.vencidos + '</div>'
     + '<div class="r">⛔ vencidos</div></div>'
+    + '<div class="cartao"><div class="n">' + dados.totais.bloqueadas + '</div>'
+    + '<div class="r">🚫 contas bloqueadas</div></div>'
     + '<div class="cartao"><div class="n">' + formatarReais(dados.receita_estimada_mes) + '</div>'
     + '<div class="r">receita estimada/mês (' + dados.totais.ativos + ' × '
     + formatarReais(dados.preco) + ')</div></div>'
+    + '<div class="cartao"><div class="n">' + formatarReais(dados.recebido_mes_atual) + '</div>'
+    + '<div class="r">💰 recebido neste mês (Pix aprovados)</div></div>'
+    + '<div class="cartao"><div class="n">' + formatarReais(dados.recebido_mes_anterior) + '</div>'
+    + '<div class="r">💰 recebido no mês anterior</div></div>'
     + '</div>'
     + '<div class="aviso">💡 A receita é uma <b>estimativa</b> pelos prazos '
     + '(assinantes ativos × preço), não é o extrato do Mercado Pago.</div>'
@@ -883,23 +1274,115 @@ function paginaPainelAdmin(url, aviso) {
     + '<label>Dias de teste grátis<input type="number" name="dias_teste" '
     + 'min="0" max="90" required value="' + dados.dias_teste + '"></label>'
     + '<button type="submit">Salvar valor</button></form></div>'
+
+    // 📣 Aviso pros compradores
+    + '<div class="plano"><h2>📣 Aviso pros compradores</h2>'
+    + '<p class="sub" style="margin:0">Texto que aparece no aplicativo de '
+    + 'quem assina (ex.: promoção, manutenção, recado). '
+    + (avisoCfg.exibido_agora
+      ? 'Agora está <b>aparecendo</b> no app.'
+      : 'Agora <b>não</b> está aparecendo (desligado, vazio ou vencido).')
+    + ' Salvou texto novo, o app mostra de novo.</p>'
+    + '<form method="POST" action="/admin/aviso" style="flex-direction:column;'
+    + 'align-items:stretch">'
+    + '<textarea name="texto" rows="3" maxlength="500" '
+    + 'placeholder="Ex.: Promoção de Natal: use o cupom NATAL10 e ganhe 10% de desconto!">'
+    + escaparHtml(avisoCfg.texto) + '</textarea>'
+    + '<div style="display:flex;flex-wrap:wrap;gap:14px;align-items:flex-end">'
+    + '<label class="check"><input type="checkbox" name="ativo" value="1"'
+    + (avisoCfg.ativo ? ' checked' : '') + '> Mostrar no aplicativo</label>'
+    + '<label>Validade (opcional)<input type="datetime-local" name="validade" '
+    + 'value="' + escaparHtml(avisoCfg.validade_texto) + '"></label>'
+    + '<button type="submit">Salvar aviso</button></div></form></div>'
+
+    // 🏷️ Cupons
+    + '<div class="plano"><h2>🏷️ Cupons de desconto</h2>'
+    + '<p class="sub" style="margin:0">O comprador digita o código na hora '
+    + 'de pagar e o Pix já sai com desconto (mínimo R$ 1,00). Cada conta '
+    + 'usa o mesmo cupom uma vez só; o uso conta quando o pagamento é '
+    + 'aprovado.</p>'
+    + '<form method="POST" action="/admin/cupom/criar">'
+    + '<label>Código<input type="text" name="codigo" required maxlength="30" '
+    + 'placeholder="Ex.: NATAL10" style="text-transform:uppercase"></label>'
+    + '<label>Tipo<select name="tipo">'
+    + '<option value="percentual">% de desconto</option>'
+    + '<option value="fixo">R$ de desconto</option></select></label>'
+    + '<label>Valor<input type="text" name="valor" inputmode="decimal" '
+    + 'required placeholder="Ex.: 10 ou 5,00"></label>'
+    + '<label>Validade (opcional)<input type="date" name="validade"></label>'
+    + '<label>Limite de usos (opcional)<input type="number" name="limite_usos" '
+    + 'min="1" placeholder="sem limite"></label>'
+    + '<button type="submit">Criar cupom</button></form>'
+    + (dados.cupons.length
+      ? '<table style="margin-top:12px"><tr><th>Código</th><th>Desconto</th>'
+        + '<th>Validade</th><th>Usos</th><th>Situação</th><th>Ações</th></tr>'
+        + linhasCupons + '</table>'
+      : '<p class="sub" style="margin:10px 0 0">Nenhum cupom criado ainda.</p>')
+    + '</div>'
+
+    // 🔔 Aviso pro dono
+    + '<div class="plano"><h2>🔔 Aviso pro dono</h2>'
+    + '<p class="sub" style="margin:0">E-mail para você quando uma conta '
+    + 'nova é criada e quando um pagamento é aprovado. '
+    + (dados.notificacoes_dono_ativo
+      ? 'Agora está <b>ligado</b>.' : 'Agora está <b>desligado</b>.')
+    + '</p><form method="POST" action="/admin/notificacoes">'
+    + '<input type="hidden" name="ativo" value="'
+    + (dados.notificacoes_dono_ativo ? '0' : '1') + '">'
+    + '<button class="sec" type="submit">'
+    + (dados.notificacoes_dono_ativo ? 'Desligar avisos' : 'Ligar avisos')
+    + '</button></form></div>'
+
+    // 📈 Gráfico de crescimento
+    + '<div class="plano"><h2>📈 Crescimento — contas novas por semana</h2>'
+    + '<p class="sub" style="margin:0">Últimas 8 semanas (a atual ainda '
+    + 'está correndo), pela data de cadastro.'
+    + (dados.grafico.sem_data
+      ? ' ' + dados.grafico.sem_data + ' conta(s) sem data de cadastro '
+        + 'ficaram fora do gráfico.'
+      : '')
+    + '</p><div class="grafico">' + barras + '</div></div>'
+
+    // Contas + ações
+    + '<h2 style="font-size:18px;margin:18px 0 8px">👥 Contas</h2>'
+    + '<p class="sub" style="margin:0 0 10px">🎁 Dar dias estende o prazo '
+    + 'na hora (só adiciona). 🚫 Bloquear corta o acesso e impede o '
+    + 'pagamento até desbloquear; desbloquear volta com o prazo que tinha.</p>'
     + '<form class="busca" method="GET" action="/admin">'
     + '<input type="search" name="q" placeholder="Buscar por e-mail" value="'
     + escaparHtml(url.searchParams.get('q') || '') + '">'
     + '<select name="situacao">'
     + opcao('', 'Todas as situações') + opcao('ativo', '✅ Ativos pagos')
     + opcao('teste', '🎁 Teste grátis') + opcao('vencido', '⛔ Vencidos')
+    + opcao('bloqueado', '🚫 Bloqueadas')
     + '</select><button type="submit">Buscar</button>'
     + '<a class="botao sec" href="/admin">🔄 Atualizar</a></form>'
     + '<p class="sub">Mostrando ' + lista.length + ' de ' + dados.totais.contas
     + ' conta(s), ordenadas pelo vencimento (quem vence primeiro, no topo).</p>'
     + (lista.length
       ? '<table><tr><th>E-mail</th><th>Situação</th><th>Restam</th>'
-        + '<th>Vence em</th><th>Cadastro</th></tr>' + linhas + '</table>'
+        + '<th>Vence em</th><th>Cadastro</th><th>Ações</th></tr>' + linhas + '</table>'
       : '<p>Nenhuma conta encontrada com esse filtro.</p>')
+
+    // 🧾 Histórico de pagamentos
+    + '<div class="plano" style="margin-top:16px"><h2>🧾 Histórico de pagamentos</h2>'
+    + '<p class="sub" style="margin:0">Pix aprovados, mais recentes '
+    + 'primeiro (mostrando ' + dados.historico.length + ' de '
+    + dados.historico_total + '). Recebido neste mês: <b>'
+    + formatarReais(dados.recebido_mes_atual) + '</b> · mês anterior: <b>'
+    + formatarReais(dados.recebido_mes_anterior) + '</b>.</p>'
+    + '<div class="aviso" style="margin:10px 0 0">ℹ️ O histórico começa a '
+    + 'contar desta versão do servidor: pagamentos anteriores não aparecem aqui.</div>'
+    + (dados.historico.length
+      ? '<table style="margin-top:10px"><tr><th>Data/hora</th><th>Conta</th>'
+        + '<th>Valor</th><th>Dias</th><th>Cupom</th><th>Pagamento</th></tr>'
+        + linhasHistorico + '</table>'
+      : '<p class="sub" style="margin:10px 0 0">Nenhum pagamento registrado ainda.</p>')
+    + '</div>'
     + '<p class="rodape">Atualizado agora. Se o servidor reiniciar e apagar '
     + 'a lista (plano grátis do Render), as contas voltam a aparecer conforme '
-    + 'cada comprador abre o aplicativo.</p>'
+    + 'cada comprador abre o aplicativo — mas histórico, cupons, aviso e '
+    + 'bloqueios se perdem junto com o arquivo.</p>'
     + '<form method="POST" action="/admin/sair">'
     + '<button class="sec" type="submit">Sair do painel</button></form>');
 }
@@ -951,9 +1434,7 @@ const server = http.createServer(async (req, res) => {
 
 
     // ----- painel do dono (/admin) -----
-    if (url.pathname === '/admin' || url.pathname === '/admin/login'
-        || url.pathname === '/admin/sair' || url.pathname === '/admin/dados'
-        || url.pathname === '/admin/preco') {
+    if (url.pathname === '/admin' || url.pathname.startsWith('/admin/')) {
       if (!ADMIN_SENHA) {
         if (url.pathname === '/admin/dados') {
           return sendJson(res, 503, {
@@ -1033,10 +1514,10 @@ const server = http.createServer(async (req, res) => {
           erro = 'Dias de teste inválidos: digite um número de 0 a 90.';
         }
         if (erro) return sendHtml(res, 400, paginaPainelAdmin(url, { erro }));
-        db.config = {
+        db.config = Object.assign({}, db.config, {
           preco, dias_plano: diasP, dias_teste: diasT,
           alterado_em: Date.now(),
-        };
+        });
         salvar();
         console.log('Valor do plano alterado no painel: R$ '
           + preco.toFixed(2) + ' / ' + diasP + ' dias, teste ' + diasT + ' dias');
@@ -1045,6 +1526,165 @@ const server = http.createServer(async (req, res) => {
             + ' dias, teste grátis de ' + diasT + ' dia(s). '
             + 'Já vale para os próximos Pix.',
         }));
+      }
+      // ----- acoes do painel (v3.7): so o dono, logado -----
+      const ROTAS_ADMIN_POST = ['/admin/conta/dias', '/admin/conta/bloquear',
+        '/admin/notificacoes', '/admin/cupom/criar', '/admin/cupom/alternar',
+        '/admin/cupom/excluir', '/admin/aviso'];
+      if (req.method === 'POST' && ROTAS_ADMIN_POST.includes(url.pathname)) {
+        if (!sessaoAdminValida(req)) {
+          return sendHtml(res, 401, paginaLoginAdmin(
+            'Entre no painel para usar esta função.'));
+        }
+        const form = await readForm(req);
+        const responder = (ok, erro) => sendHtml(res, erro ? 400 : 200,
+          paginaPainelAdmin(new URL('/admin', 'http://localhost'),
+            erro ? { erro } : { ok }));
+
+        if (url.pathname === '/admin/conta/dias') {
+          const email = normalizarEmail(form.email);
+          const conta = db.contas[email];
+          const dias = parseInt(form.dias, 10);
+          if (!conta) return responder(null, 'Conta não encontrada: ' + email);
+          if (!Number.isFinite(dias) || dias < 1 || dias > 366) {
+            return responder(null,
+              'Dias inválidos: digite um número de 1 a 366 (só dá para adicionar).');
+          }
+          const base = Math.max(Date.now(), conta.expira_em || 0);
+          conta.expira_em = base + dias * DIA_MS;
+          for (const id of Object.keys(db.licencas)) {
+            const lic = db.licencas[id];
+            if (lic.conta_email === conta.email) {
+              lic.expira_em = Math.max(lic.expira_em || 0, conta.expira_em);
+            }
+          }
+          salvar();
+          console.log('Painel: +' + dias + ' dia(s) para ' + email);
+          return responder('🎁 Pronto: +' + dias + ' dia(s) para ' + email
+            + '. Novo vencimento: ' + formatarData(conta.expira_em) + '.');
+        }
+
+        if (url.pathname === '/admin/conta/bloquear') {
+          const email = normalizarEmail(form.email);
+          const conta = db.contas[email];
+          if (!conta) return responder(null, 'Conta não encontrada: ' + email);
+          if (form.acao === 'bloquear') {
+            conta.bloqueada = true;
+            conta.bloqueado_em = Date.now();
+            salvar();
+            console.log('Painel: conta bloqueada:', email);
+            return responder('🚫 Conta bloqueada: ' + email
+              + '. Ela perdeu o acesso e não consegue pagar até você desbloquear.');
+          }
+          if (form.acao === 'desbloquear') {
+            conta.bloqueada = false;
+            delete conta.bloqueado_em;
+            salvar();
+            console.log('Painel: conta desbloqueada:', email);
+            return responder('🔓 Conta desbloqueada: ' + email
+              + '. Voltou com o prazo que tinha (vence em '
+              + formatarData(conta.expira_em) + ').');
+          }
+          return responder(null, 'Ação inválida.');
+        }
+
+        if (url.pathname === '/admin/notificacoes') {
+          db.notificacoes_dono = { ativo: form.ativo === '1' };
+          salvar();
+          return responder(db.notificacoes_dono.ativo
+            ? '🔔 Avisos pro dono ligados: conta nova e pagamento aprovado '
+              + 'chegam no seu e-mail.'
+            : '🔕 Avisos pro dono desligados.');
+        }
+
+        if (url.pathname === '/admin/cupom/criar') {
+          const codigo = normalizarCupom(form.codigo);
+          const tipo = form.tipo === 'fixo' ? 'fixo' : 'percentual';
+          const valor = parseValorBR(form.valor);
+          const limite = String(form.limite_usos || '').trim()
+            ? parseInt(form.limite_usos, 10) : null;
+          let validade = null, validadeData = null;
+          const validadeTxt = String(form.validade || '').trim();
+          if (validadeTxt) {
+            const m = validadeTxt.match(/^(\d{4})-(\d{2})-(\d{2})$/);
+            if (!m) return responder(null, 'Validade do cupom inválida.');
+            // Vale ate o fim do dia escolhido (UTC).
+            validade = Date.UTC(+m[1], +m[2] - 1, +m[3], 23, 59, 59, 999);
+            validadeData = validadeTxt;
+          }
+          if (!/^[A-Z0-9_-]{2,30}$/.test(codigo)) {
+            return responder(null, 'Código do cupom inválido: use de 2 a 30 '
+              + 'letras/números (sem espaço nem acento), ex.: NATAL10.');
+          }
+          if (db.cupons[codigo]) {
+            return responder(null, 'Já existe um cupom com o código ' + codigo + '.');
+          }
+          if (valor === null || valor <= 0
+              || (tipo === 'percentual' && valor > 100)) {
+            return responder(null, tipo === 'percentual'
+              ? 'Desconto inválido: digite uma porcentagem de 1 a 100.'
+              : 'Desconto inválido: digite um valor em reais maior que zero, ex.: 5,00.');
+          }
+          if (limite !== null && (!Number.isFinite(limite) || limite < 1)) {
+            return responder(null,
+              'Limite de usos inválido: digite um número a partir de 1, ou deixe vazio.');
+          }
+          db.cupons[codigo] = {
+            codigo, tipo, valor, validade, validade_data: validadeData,
+            limite_usos: limite, ativo: true, usos: [], criado_em: Date.now(),
+          };
+          salvar();
+          console.log('Painel: cupom criado:', codigo);
+          return responder('🏷️ Cupom ' + codigo + ' criado e ativo: '
+            + (tipo === 'percentual'
+              ? String(valor).replace('.', ',') + '% de desconto'
+              : formatarReais(valor) + ' de desconto') + '.');
+        }
+
+        if (url.pathname === '/admin/cupom/alternar'
+            || url.pathname === '/admin/cupom/excluir') {
+          const codigo = normalizarCupom(form.codigo);
+          const cupom = db.cupons[codigo];
+          if (!cupom) return responder(null, 'Cupom não encontrado: ' + codigo);
+          if (url.pathname === '/admin/cupom/excluir') {
+            delete db.cupons[codigo];
+            salvar();
+            console.log('Painel: cupom excluido:', codigo);
+            return responder('🗑️ Cupom ' + codigo + ' excluído.');
+          }
+          cupom.ativo = !cupom.ativo;
+          salvar();
+          return responder(cupom.ativo
+            ? '✅ Cupom ' + codigo + ' ativado.'
+            : '⛔ Cupom ' + codigo + ' desativado: ninguém consegue usar '
+              + 'até você ativar de novo.');
+        }
+
+        if (url.pathname === '/admin/aviso') {
+          const texto = String(form.texto || '').trim().slice(0, 500);
+          const ativo = form.ativo === '1';
+          const validadeTxt = String(form.validade || '').trim();
+          let validade = null;
+          if (validadeTxt) {
+            validade = Date.parse(validadeTxt);
+            if (!Number.isFinite(validade)) {
+              return responder(null, 'Validade do aviso inválida.');
+            }
+          }
+          if (ativo && !texto) {
+            return responder(null,
+              'Escreva o texto do aviso antes de ligar a exibição.');
+          }
+          db.aviso_compradores = {
+            texto, ativo, validade, validade_texto: validadeTxt,
+            atualizado_em: Date.now(),
+          };
+          salvar();
+          console.log('Painel: aviso aos compradores salvo (ativo=' + ativo + ')');
+          return responder(ativo
+            ? '📣 Aviso salvo e aparecendo no aplicativo dos compradores.'
+            : '📣 Aviso salvo e desligado: não aparece no aplicativo.');
+        }
       }
       if (req.method === 'GET' && url.pathname === '/admin') {
         if (!sessaoAdminValida(req)) return sendHtml(res, 200, paginaLoginAdmin(''));
@@ -1177,6 +1817,8 @@ const server = http.createServer(async (req, res) => {
         };
         db.contas[email] = conta;
         console.log('Nova conta criada:', email);
+        notificarDono('🎉 Conta nova — D2STREAMING Clientes',
+          'Uma conta nova foi criada no D2STREAMING Clientes: ' + email + '.');
       } else {
         // Conta restaurada apos perda da lista (sem senha): registrar de
         // novo com o mesmo e-mail redefine a senha e mantem a validade.
@@ -1391,19 +2033,45 @@ const server = http.createServer(async (req, res) => {
         return sendJson(res, 401, ERRO_SESSAO_INVALIDA);
       }
       const conta = contaDaSessao(body.sessao_token, body.licenca_token);
+      const deviceId = String(body.device_id || '').trim();
+      // Conta bloqueada nao paga (nem logada, nem pelo aparelho vinculado).
+      let contaBloqueada = conta && conta.bloqueada ? conta : null;
+      if (!contaBloqueada && !conta && deviceId) {
+        const lic = db.licencas[deviceId];
+        if (lic && lic.conta_email && db.contas[lic.conta_email]
+            && db.contas[lic.conta_email].bloqueada) {
+          contaBloqueada = db.contas[lic.conta_email];
+        }
+      }
+      if (contaBloqueada) {
+        return sendJson(res, 403, {
+          erro: 'conta_bloqueada',
+          mensagem: 'Sua conta está bloqueada. Fale com o suporte.',
+        });
+      }
+      // Cupom opcional: invalido recusa SEM gerar Pix nenhum.
+      const referencia = conta ? 'conta:' + conta.id : deviceId;
+      if (!conta && !deviceId) {
+        return sendJson(res, 400, { erro: 'device_id obrigatorio' });
+      }
+      const cupomInfo = validarCupom(body.cupom, referencia,
+        conta ? conta.email : null);
+      if (cupomInfo && cupomInfo.mensagem) {
+        return sendJson(res, 400, {
+          erro: 'cupom_invalido', mensagem: cupomInfo.mensagem,
+        });
+      }
       if (conta) {
-        const pag = await criarPagamentoPix('conta:' + conta.id, conta.email);
+        const pag = await criarPagamentoPix(referencia, conta.email, cupomInfo);
         return sendJson(res, 200, pag);
       }
-      const deviceId = String(body.device_id || '').trim();
-      if (!deviceId) return sendJson(res, 400, { erro: 'device_id obrigatorio' });
       if (!db.licencas[deviceId]) {
         db.licencas[deviceId] = {
           device_id: deviceId, nome: '', criado_em: Date.now(), expira_em: 0, pagou: false,
         };
         salvar();
       }
-      const pag = await criarPagamentoPix(deviceId, null);
+      const pag = await criarPagamentoPix(deviceId, null, cupomInfo);
       return sendJson(res, 200, pag);
     }
 
