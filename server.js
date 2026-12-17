@@ -5,9 +5,11 @@
 //   PORT            porta HTTP (padrao 3000; Render/Railway definem sozinhos)
 //   MP_ACCESS_TOKEN Access Token de PRODUCAO do Mercado Pago (obrigatorio p/ Pix real)
 //   BASE_URL        URL publica do servidor, ex.: https://d2-clientes.onrender.com
-//   PRECO           preco mensal em reais (padrao 15.00)
-//   DIAS_TESTE      dias gratis de teste (padrao 7)
-//   DIAS_PLANO      dias adicionados a cada pagamento (padrao 30)
+//   PRECO           preco mensal inicial em reais (padrao 15.00)
+//   DIAS_TESTE      dias gratis de teste inicial (padrao 7)
+//   DIAS_PLANO      dias por pagamento inicial (padrao 30)
+//                   (depois de salvar no painel /admin, vale o valor
+//                   guardado no licencas.json, nao mais o da variavel)
 //   BREVO_API_KEY   chave API do Brevo (envio do codigo de confirmacao)
 //   EMAIL_REMETENTE e-mail remetente verificado no Brevo
 //   ADMIN_SENHA     senha do painel do dono em /admin (quantos assinantes
@@ -67,6 +69,17 @@
 // disco e temporario: um reinicio/reimplante pode apagar os backups junto
 // com as contas (a sessao/comprovante recria a conta, mas nao o backup);
 // o app reenvia sozinho na proxima alteracao/abertura.
+//
+// VALOR DO PLANO NO PAINEL (v3.6): no /admin o dono altera o preco mensal
+// (e os dias do plano/teste). A configuracao fica em db.config, no mesmo
+// licencas.json, e vale na hora: novos Pix, pagina inicial e receita
+// estimada usam o valor novo. Assinatura ja paga nao muda; Pix ja gerado
+// no valor antigo continua valendo (o valor esperado fica guardado em
+// db.pagamentos_pendentes e o webhook confere contra ele). As respostas
+// de status levam preco/dias_plano/dias_teste para o app mostrar o valor
+// certo sem precisar atualizar. Se o licencas.json for apagado (plano
+// gratis do Render), a configuracao volta ao padrao das variaveis
+// PRECO/DIAS_PLANO/DIAS_TESTE ate o dono salvar de novo no painel.
 
 const http = require('http');
 const https = require('https');
@@ -77,9 +90,10 @@ const crypto = require('crypto');
 const PORT = parseInt(process.env.PORT || '3000', 10);
 const MP_ACCESS_TOKEN = (process.env.MP_ACCESS_TOKEN || '').trim();
 const BASE_URL = (process.env.BASE_URL || '').replace(/\/+$/, '');
-const PRECO = parseFloat(process.env.PRECO || '15.00');
-const DIAS_TESTE = parseInt(process.env.DIAS_TESTE || '7', 10);
-const DIAS_PLANO = parseInt(process.env.DIAS_PLANO || '30', 10);
+// Padroes iniciais; depois de salvar no painel /admin, vale db.config.
+const PRECO_PADRAO = parseFloat(process.env.PRECO || '15.00');
+const DIAS_TESTE_PADRAO = parseInt(process.env.DIAS_TESTE || '7', 10);
+const DIAS_PLANO_PADRAO = parseInt(process.env.DIAS_PLANO || '30', 10);
 const MODO_TESTE = !MP_ACCESS_TOKEN || MP_ACCESS_TOKEN.startsWith('TEST-');
 const BREVO_API_KEY = (process.env.BREVO_API_KEY || '').trim();
 const EMAIL_REMETENTE = (process.env.EMAIL_REMETENTE || '').trim();
@@ -97,6 +111,37 @@ db.licencas = db.licencas || {};
 db.contas = db.contas || {}; // chave: e-mail em minusculas
 db.pagamentos_processados = db.pagamentos_processados || [];
 db.pagamentos_teste = db.pagamentos_teste || {};
+db.pagamentos_pendentes = db.pagamentos_pendentes || {};
+db.config = db.config || {};
+
+// ---------- valor do plano (editavel no painel /admin) ----------
+function precoAtual() {
+  const p = parseFloat(db.config.preco);
+  return (Number.isFinite(p) && p > 0 && p <= 1000) ? p : PRECO_PADRAO;
+}
+function diasPlano() {
+  const d = parseInt(db.config.dias_plano, 10);
+  return (Number.isFinite(d) && d >= 1 && d <= 366) ? d : DIAS_PLANO_PADRAO;
+}
+function diasTeste() {
+  const d = parseInt(db.config.dias_teste, 10);
+  return (Number.isFinite(d) && d >= 0 && d <= 90) ? d : DIAS_TESTE_PADRAO;
+}
+// Aceita formato brasileiro: "19,90", "1.234,56", "19.90", "R$ 20".
+// Devolve numero com 2 casas ou null se nao der para entender.
+function parseValorBR(texto) {
+  let s = String(texto == null ? '' : texto).trim()
+    .replace(/^R\$\s*/i, '').replace(/\s+/g, '');
+  if (!s) return null;
+  if (s.includes(',')) {
+    s = s.replace(/\./g, '').replace(',', '.');
+  } else if (/^\d{1,3}(\.\d{3})+$/.test(s)) {
+    s = s.replace(/\./g, ''); // "1.000" = mil, nao um real
+  }
+  if (!/^\d+(\.\d{1,2})?$/.test(s)) return null;
+  const v = parseFloat(s);
+  return Number.isFinite(v) ? Math.round(v * 100) / 100 : null;
+}
 
 let salvando = false, salvarPendente = false;
 function salvar() {
@@ -413,6 +458,8 @@ function statusDe(expiraEm, pagou, licencaToken, extra) {
   const base = Object.assign({
     expira_em: expiraEm ? new Date(expiraEm).toISOString() : null,
     licenca_token: licencaToken,
+    // Valor atual do plano: o app mostra sem precisar atualizar.
+    preco: precoAtual(), dias_plano: diasPlano(), dias_teste: diasTeste(),
   }, extra || {});
   if (expiraEm && expiraEm > agora) {
     return Object.assign(base, {
@@ -439,7 +486,7 @@ function statusConta(conta) {
   });
 }
 
-function estenderLicenca(deviceId) {
+function estenderLicenca(deviceId, dias) {
   let lic = db.licencas[deviceId];
   if (!lic) {
     lic = { device_id: deviceId, nome: '', criado_em: Date.now(), expira_em: 0, pagou: false };
@@ -447,18 +494,18 @@ function estenderLicenca(deviceId) {
   }
   // Pagamento de aparelho vinculado estende a conta.
   if (lic.conta_email && db.contas[lic.conta_email]) {
-    return estenderLicencaConta(db.contas[lic.conta_email]);
+    return estenderLicencaConta(db.contas[lic.conta_email], dias);
   }
   const base = Math.max(Date.now(), lic.expira_em || 0);
-  lic.expira_em = base + DIAS_PLANO * DIA_MS;
+  lic.expira_em = base + (dias || diasPlano()) * DIA_MS;
   lic.pagou = true;
   salvar();
   return lic;
 }
 
-function estenderLicencaConta(conta) {
+function estenderLicencaConta(conta, dias) {
   const base = Math.max(Date.now(), conta.expira_em || 0);
-  conta.expira_em = base + DIAS_PLANO * DIA_MS;
+  conta.expira_em = base + (dias || diasPlano()) * DIA_MS;
   conta.pagou = true;
   // Mantem os aparelhos vinculados em sincronia.
   for (const id of Object.keys(db.licencas)) {
@@ -502,20 +549,25 @@ function mpRequest(method, caminho, body, extraHeaders) {
 }
 
 async function criarPagamentoPix(referencia, emailPagador) {
+  const preco = precoAtual();
+  const dias = diasPlano();
   if (MODO_TESTE) {
     const id = 'teste-' + crypto.randomUUID();
-    db.pagamentos_teste[id] = { device_id: referencia, valor: PRECO, criado_em: Date.now() };
+    db.pagamentos_teste[id] = {
+      device_id: referencia, valor: preco, dias, criado_em: Date.now(),
+    };
     salvar();
     return {
       payment_id: id,
       qr_code: 'PIX-FICTICIO-DE-TESTE-' + id,
       qr_code_base64: '',
       teste: true,
-      valor: PRECO,
+      valor: preco,
+      dias_plano: dias,
     };
   }
   const body = {
-    transaction_amount: PRECO,
+    transaction_amount: preco,
     description: 'D2STREAMING Clientes - assinatura mensal',
     payment_method_id: 'pix',
     external_reference: referencia,
@@ -529,12 +581,26 @@ async function criarPagamentoPix(referencia, emailPagador) {
     throw new Error('Mercado Pago recusou a cobranca (HTTP ' + r.status + '): ' + r.raw.slice(0, 300));
   }
   const tx = (r.json.point_of_interaction || {}).transaction_data || {};
+  // Guarda o valor/dias deste Pix: se o dono mudar o preco depois de
+  // gerar o QR, quem pagar o valor antigo ainda renova normalmente.
+  db.pagamentos_pendentes[String(r.json.id)] = {
+    referencia, valor: preco, dias, criado_em: Date.now(),
+  };
+  // Limpa pendentes velhos (mais de 30 dias) para o arquivo nao crescer.
+  const limite = Date.now() - 30 * DIA_MS;
+  for (const id of Object.keys(db.pagamentos_pendentes)) {
+    if ((db.pagamentos_pendentes[id].criado_em || 0) < limite) {
+      delete db.pagamentos_pendentes[id];
+    }
+  }
+  salvar();
   return {
     payment_id: String(r.json.id),
     qr_code: tx.qr_code || '',
     qr_code_base64: tx.qr_code_base64 || '',
     teste: false,
-    valor: PRECO,
+    valor: preco,
+    dias_plano: dias,
   };
 }
 
@@ -542,10 +608,13 @@ async function processarPagamento(paymentId) {
   // Retorna true se estendeu a licenca agora; false se ja processado/nao aprovado.
   if (db.pagamentos_processados.includes(String(paymentId))) return false;
 
-  let referencia = null, valor = 0, aprovado = false;
+  let referencia = null, valor = 0, aprovado = false, dias = null;
+  let valorEsperado = null;
   if (MODO_TESTE && db.pagamentos_teste[paymentId]) {
     referencia = db.pagamentos_teste[paymentId].device_id;
     valor = db.pagamentos_teste[paymentId].valor;
+    valorEsperado = valor; // valor da epoca em que o Pix foi gerado
+    dias = db.pagamentos_teste[paymentId].dias || null;
     aprovado = true;
   } else {
     if (MODO_TESTE) return false; // id desconhecido em modo teste
@@ -556,17 +625,24 @@ async function processarPagamento(paymentId) {
     referencia = r.json.external_reference;
   }
   if (!aprovado || !referencia) return false;
-  if (valor + 0.001 < PRECO) {
-    console.warn('Pagamento', paymentId, 'com valor menor que o preco:', valor);
+  // Pix gerado antes de uma mudanca de preco vale pelo valor da epoca.
+  const pendente = db.pagamentos_pendentes[String(paymentId)];
+  if (valorEsperado === null) {
+    valorEsperado = pendente ? pendente.valor : precoAtual();
+  }
+  if (pendente && pendente.dias) dias = pendente.dias;
+  if (valor + 0.001 < valorEsperado) {
+    console.warn('Pagamento', paymentId, 'com valor menor que o esperado:', valor);
     return false;
   }
   db.pagamentos_processados.push(String(paymentId));
+  delete db.pagamentos_pendentes[String(paymentId)];
   if (String(referencia).startsWith('conta:')) {
     const conta = contaPorId(String(referencia).slice('conta:'.length));
-    if (conta) estenderLicencaConta(conta);
+    if (conta) estenderLicencaConta(conta, dias);
     else console.warn('Pagamento', paymentId, 'para conta desconhecida:', referencia);
   } else {
-    estenderLicenca(referencia);
+    estenderLicenca(referencia, dias);
   }
   console.log('Pagamento aprovado', paymentId, '-> licenca estendida para', referencia);
   return true;
@@ -670,9 +746,11 @@ function dadosAdmin() {
   };
   return {
     totais,
-    preco: PRECO,
+    preco: precoAtual(),
+    dias_plano: diasPlano(),
+    dias_teste: diasTeste(),
     // Estimativa pelos prazos (ativos pagos x preco), nao extrato.
-    receita_estimada_mes: totais.ativos * PRECO,
+    receita_estimada_mes: totais.ativos * precoAtual(),
     contas,
     gerado_em: agora,
   };
@@ -709,6 +787,16 @@ const ADMIN_CSS = '<style>'
   + '.selo.teste{background:#574408;color:#fde68a}'
   + '.selo.vencido{background:#5b1a24;color:#fca5a5}'
   + '.rodape{color:#c9b8c4;font-size:13px;margin-top:16px;line-height:1.5}'
+  + '.plano{background:#241a21;border:1px solid #4a2b3d;border-radius:12px;'
+  + 'padding:14px;margin-bottom:14px}'
+  + '.plano h2{font-size:18px;margin:0 0 4px;color:#fff}'
+  + '.plano form{display:flex;flex-wrap:wrap;gap:10px;align-items:flex-end;'
+  + 'margin-top:10px}'
+  + '.plano label{font-size:13px;color:#c9b8c4;display:flex;'
+  + 'flex-direction:column;gap:4px}'
+  + '.plano input{width:130px;box-sizing:border-box}'
+  + '.ok{background:#12351f;border:1px solid #1f6b3a;border-radius:10px;'
+  + 'padding:10px 12px;font-size:14px;margin-bottom:14px}'
   + '.login{max-width:360px;margin:8vh auto 0}'
   + '.login input{width:100%;box-sizing:border-box;margin-bottom:10px}'
   + '.login button{width:100%}'
@@ -742,7 +830,8 @@ function paginaLoginAdmin(mensagemErro) {
     + 'na variável ADMIN_SENHA no Render.</p></div>');
 }
 
-function paginaPainelAdmin(url) {
+function paginaPainelAdmin(url, aviso) {
+  aviso = aviso || {};
   const dados = dadosAdmin();
   const q = String(url.searchParams.get('q') || '').trim().toLowerCase();
   const situacao = String(url.searchParams.get('situacao') || '').trim();
@@ -775,6 +864,25 @@ function paginaPainelAdmin(url) {
     + '</div>'
     + '<div class="aviso">💡 A receita é uma <b>estimativa</b> pelos prazos '
     + '(assinantes ativos × preço), não é o extrato do Mercado Pago.</div>'
+    + (aviso.ok ? '<div class="ok">' + escaparHtml(aviso.ok) + '</div>' : '')
+    + (aviso.erro ? '<div class="erro">' + escaparHtml(aviso.erro) + '</div>' : '')
+    + '<div class="plano"><h2>💰 Valor do plano</h2>'
+    + '<p class="sub" style="margin:0">Hoje: <b>' + formatarReais(dados.preco)
+    + '</b> por ' + dados.dias_plano + ' dias, com ' + dados.dias_teste
+    + ' dia(s) de teste grátis. Mudou aqui, vale na hora para os próximos '
+    + 'Pix — quem já pagou não muda, e Pix já gerado no valor antigo '
+    + 'continua valendo.</p>'
+    + '<form method="POST" action="/admin/preco" '
+    + 'onsubmit="return confirm(\'Salvar o novo valor do plano? '
+    + 'Ele vale na hora para os próximos Pix.\')">'
+    + '<label>Valor mensal (R$)<input type="text" name="preco" '
+    + 'inputmode="decimal" required value="'
+    + dados.preco.toFixed(2).replace('.', ',') + '"></label>'
+    + '<label>Dias do plano<input type="number" name="dias_plano" '
+    + 'min="1" max="366" required value="' + dados.dias_plano + '"></label>'
+    + '<label>Dias de teste grátis<input type="number" name="dias_teste" '
+    + 'min="0" max="90" required value="' + dados.dias_teste + '"></label>'
+    + '<button type="submit">Salvar valor</button></form></div>'
     + '<form class="busca" method="GET" action="/admin">'
     + '<input type="search" name="q" placeholder="Buscar por e-mail" value="'
     + escaparHtml(url.searchParams.get('q') || '') + '">'
@@ -833,7 +941,7 @@ const server = http.createServer(async (req, res) => {
     if (req.method === 'GET' && url.pathname === '/') {
       res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
       res.end('<h1>D2STREAMING Clientes - servidor online</h1><p>Assinatura: R$ ' +
-        PRECO.toFixed(2).replace('.', ',') + '/mes, ' + DIAS_TESTE + ' dias gratis de teste.' +
+        precoAtual().toFixed(2).replace('.', ',') + '/mes, ' + diasTeste() + ' dias gratis de teste.' +
         (MODO_TESTE ? ' <b>(MODO TESTE - Pix ficticio)</b>' : '') + '</p><p>Confirmacao por e-mail: ' +
         (EMAIL_CONFIGURADO ? 'ativa.' : 'ainda nao configurada.') +
         '</p><p>Backup na nuvem: ativo.</p><p>Painel do dono (/admin): ' +
@@ -844,7 +952,8 @@ const server = http.createServer(async (req, res) => {
 
     // ----- painel do dono (/admin) -----
     if (url.pathname === '/admin' || url.pathname === '/admin/login'
-        || url.pathname === '/admin/sair' || url.pathname === '/admin/dados') {
+        || url.pathname === '/admin/sair' || url.pathname === '/admin/dados'
+        || url.pathname === '/admin/preco') {
       if (!ADMIN_SENHA) {
         if (url.pathname === '/admin/dados') {
           return sendJson(res, 503, {
@@ -903,6 +1012,39 @@ const server = http.createServer(async (req, res) => {
           });
         }
         return sendJson(res, 200, dadosAdmin());
+      }
+      if (req.method === 'POST' && url.pathname === '/admin/preco') {
+        // Alterar o valor do plano: so o dono, logado no painel.
+        if (!sessaoAdminValida(req)) {
+          return sendHtml(res, 401, paginaLoginAdmin(
+            'Entre no painel para alterar o valor do plano.'));
+        }
+        const form = await readForm(req);
+        const preco = parseValorBR(form.preco);
+        const diasP = parseInt(form.dias_plano, 10);
+        const diasT = parseInt(form.dias_teste, 10);
+        let erro = '';
+        if (preco === null || preco <= 0 || preco > 1000) {
+          erro = 'Valor inválido: digite um valor maior que zero e até '
+            + 'R$ 1.000,00, por exemplo 19,90.';
+        } else if (!Number.isFinite(diasP) || diasP < 1 || diasP > 366) {
+          erro = 'Dias do plano inválidos: digite um número de 1 a 366.';
+        } else if (!Number.isFinite(diasT) || diasT < 0 || diasT > 90) {
+          erro = 'Dias de teste inválidos: digite um número de 0 a 90.';
+        }
+        if (erro) return sendHtml(res, 400, paginaPainelAdmin(url, { erro }));
+        db.config = {
+          preco, dias_plano: diasP, dias_teste: diasT,
+          alterado_em: Date.now(),
+        };
+        salvar();
+        console.log('Valor do plano alterado no painel: R$ '
+          + preco.toFixed(2) + ' / ' + diasP + ' dias, teste ' + diasT + ' dias');
+        return sendHtml(res, 200, paginaPainelAdmin(url, {
+          ok: '✅ Valor salvo: ' + formatarReais(preco) + ' por ' + diasP
+            + ' dias, teste grátis de ' + diasT + ' dia(s). '
+            + 'Já vale para os próximos Pix.',
+        }));
       }
       if (req.method === 'GET' && url.pathname === '/admin') {
         if (!sessaoAdminValida(req)) return sendHtml(res, 200, paginaLoginAdmin(''));
@@ -1049,7 +1191,7 @@ const server = http.createServer(async (req, res) => {
       vincularAparelho(conta, String(body.device_id || '').trim(), body.licenca_token);
       if (!conta.expira_em) {
         // Conta nova sem licenca de aparelho: comeca os dias gratis.
-        conta.expira_em = Date.now() + DIAS_TESTE * DIA_MS;
+        conta.expira_em = Date.now() + diasTeste() * DIA_MS;
         salvar();
       }
       return sendJson(res, 200, Object.assign(statusConta(conta), {
@@ -1216,7 +1358,7 @@ const server = http.createServer(async (req, res) => {
           device_id: deviceId,
           nome: String(body.nome || ''),
           criado_em: Date.now(),
-          expira_em: Date.now() + DIAS_TESTE * DIA_MS,
+          expira_em: Date.now() + diasTeste() * DIA_MS,
           pagou: false,
         };
         db.licencas[deviceId] = lic;
