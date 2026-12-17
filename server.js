@@ -122,6 +122,17 @@
 // Render), historico/cupons/aviso/bloqueios somem junto com as contas
 // (a sessao/comprovante recria a conta, mas nao essas coisas).
 //
+// AVISO DE ATUALIZACAO DO APP (v3.9): a config persistida (db.config)
+// ganha versao_app / versao_codigo_app / link_download_app, editaveis
+// no painel /admin (secao "Atualizacao do aplicativo", POST
+// /admin/atualizacao, so com sessao admin). Padrao inicial 3.9 /
+// codigo 21 / link do GitHub, para ninguem receber aviso a toa; se o
+// licencas.json for apagado (wipe do Render), volta a esse padrao ate
+// o dono salvar de novo. Toda resposta de status/login/cadastro leva
+// tambem versao_mais_nova, versao_codigo_mais_nova e link_download:
+// o app compara o codigo interno dele com versao_codigo_mais_nova e,
+// se o dele for menor, mostra o aviso com o link de download.
+//
 // VALOR DO PLANO NO PAINEL (v3.6): no /admin o dono altera o preco mensal
 // (e os dias do plano/teste). A configuracao fica em db.config, no mesmo
 // licencas.json, e vale na hora: novos Pix, pagina inicial e receita
@@ -146,6 +157,11 @@ const BASE_URL = (process.env.BASE_URL || '').replace(/\/+$/, '');
 const PRECO_PADRAO = parseFloat(process.env.PRECO || '11.00');
 const DIAS_TESTE_PADRAO = parseInt(process.env.DIAS_TESTE || '3', 10);
 const DIAS_PLANO_PADRAO = parseInt(process.env.DIAS_PLANO || '30', 10);
+// Aviso de atualizacao (v3.9): padroes ate o dono salvar no painel.
+const VERSAO_APP_PADRAO = '3.9';
+const VERSAO_CODIGO_APP_PADRAO = 21;
+const LINK_DOWNLOAD_APP_PADRAO = 'https://github.com/bacuralbacural22-art/'
+  + 'd2streaming-clientes-app/raw/main/D2STREAMING-Clientes.apk';
 const MODO_TESTE = !MP_ACCESS_TOKEN || MP_ACCESS_TOKEN.startsWith('TEST-');
 const BREVO_API_KEY = (process.env.BREVO_API_KEY || '').trim();
 const EMAIL_REMETENTE = (process.env.EMAIL_REMETENTE || '').trim();
@@ -185,6 +201,40 @@ function diasPlano() {
 function diasTeste() {
   const d = parseInt(db.config.dias_teste, 10);
   return (Number.isFinite(d) && d >= 0 && d <= 90) ? d : DIAS_TESTE_PADRAO;
+}
+// ---------- aviso de atualizacao do app (v3.9) ----------
+// Valores guardados em db.config (licencas.json); valor ausente ou
+// invalido cai no padrao 3.9/21/link do GitHub (ex.: apos wipe).
+function versaoAppValida(texto) {
+  return /^\d+\.\d+(\.\d+)?$/.test(String(texto || '').trim());
+}
+function linkDownloadValido(texto) {
+  try {
+    const u = new URL(String(texto || '').trim());
+    return (u.protocol === 'http:' || u.protocol === 'https:') && !!u.hostname;
+  } catch (e) { return false; }
+}
+function versaoAppAtual() {
+  const v = String(db.config.versao_app || '').trim();
+  return versaoAppValida(v) ? v : VERSAO_APP_PADRAO;
+}
+function versaoCodigoAppAtual() {
+  const c = db.config.versao_codigo_app;
+  const n = (typeof c === 'string' && /^\d+$/.test(c.trim()))
+    ? parseInt(c.trim(), 10) : c;
+  return (Number.isInteger(n) && n > 0) ? n : VERSAO_CODIGO_APP_PADRAO;
+}
+function linkDownloadAppAtual() {
+  const l = String(db.config.link_download_app || '').trim();
+  return linkDownloadValido(l) ? l : LINK_DOWNLOAD_APP_PADRAO;
+}
+// Campos do aviso que vao em toda resposta de status/login/cadastro.
+function camposAtualizacao() {
+  return {
+    versao_mais_nova: versaoAppAtual(),
+    versao_codigo_mais_nova: versaoCodigoAppAtual(),
+    link_download: linkDownloadAppAtual(),
+  };
 }
 // Aceita formato brasileiro: "19,90", "1.234,56", "19.90", "R$ 20".
 // Devolve numero com 2 casas ou null se nao der para entender.
@@ -642,7 +692,8 @@ function statusDe(expiraEm, pagou, licencaToken, extra, bloqueada) {
     // v3.7: bloqueio da conta e aviso do dono (contrato com o app).
     bloqueada: !!bloqueada,
     aviso: avisoAtual(),
-  }, extra || {});
+    // v3.9: aviso de atualizacao (versao_mais_nova etc.).
+  }, camposAtualizacao(), extra || {});
   if (bloqueada) {
     // Conta bloqueada pelo dono: status proprio (app antigo cai na tela
     // de bloqueio/vencido), validade preservada para o desbloqueio.
@@ -669,6 +720,9 @@ function statusLicenca(lic) {
       status: 'novo', expira_em: null, dias_restantes: 0, horas_restantes: 0,
       preco: precoAtual(), dias_plano: diasPlano(), dias_teste: diasTeste(),
       bloqueada: false, aviso: avisoAtual(),
+      versao_mais_nova: versaoAppAtual(),
+      versao_codigo_mais_nova: versaoCodigoAppAtual(),
+      link_download: linkDownloadAppAtual(),
     };
   }
   // Aparelho vinculado a uma conta: a validade que vale e a da conta.
@@ -1054,6 +1108,9 @@ function dadosAdmin() {
     preco: precoAtual(),
     dias_plano: diasPlano(),
     dias_teste: diasTeste(),
+    versao_app: versaoAppAtual(),
+    versao_codigo_app: versaoCodigoAppAtual(),
+    link_download_app: linkDownloadAppAtual(),
     // Estimativa pelos prazos (ativos pagos x preco), nao extrato.
     receita_estimada_mes: totais.ativos * precoAtual(),
     contas,
@@ -1312,6 +1369,32 @@ function paginaPainelAdmin(url, aviso) {
     + 'min="0" max="90" required value="' + dados.dias_teste + '"></label>'
     + '<button type="submit">Salvar valor</button></form></div>'
 
+    // 🔄 Atualização do aplicativo (v3.9)
+    + '<div class="plano"><h2>🔄 Atualização do aplicativo</h2>'
+    + '<p class="sub" style="margin:0">Versão mais nova hoje: <b>'
+    + escaparHtml(dados.versao_app) + '</b> (código '
+    + dados.versao_codigo_app + '). Quem estiver com versão antiga '
+    + 'recebe o aviso ao abrir o aplicativo, com o link de download.</p>'
+    + '<p class="sub" style="margin:8px 0 0">Quando lançar versão nova: '
+    + 'suba o APK novo no GitHub com o mesmo nome '
+    + '(D2STREAMING-Clientes.apk) e mude o número aqui. Quem tiver '
+    + 'versão antiga recebe o aviso ao abrir o aplicativo.</p>'
+    + '<form method="POST" action="/admin/atualizacao" '
+    + 'onsubmit="return confirm(\'Salvar a versão mais nova do aplicativo? '
+    + 'Quem tiver versão antiga vai receber o aviso ao abrir o aplicativo.\')">'
+    + '<label>Número da versão<input type="text" name="versao_app" '
+    + 'required placeholder="Ex.: 3.9" value="'
+    + escaparHtml(dados.versao_app) + '"></label>'
+    + '<label>Código da versão<input type="number" name="versao_codigo_app" '
+    + 'min="1" step="1" required value="' + dados.versao_codigo_app + '">'
+    + '<span class="pequeno">É o número interno que sobe a cada versão: '
+    + '3.9 = 21, próxima 22, depois 23...</span></label>'
+    + '<label style="flex:1;min-width:240px">Link de download do APK'
+    + '<input type="url" name="link_download_app" required '
+    + 'style="width:100%" value="'
+    + escaparHtml(dados.link_download_app) + '"></label>'
+    + '<button type="submit">Salvar atualização</button></form></div>'
+
     // 📣 Aviso pros compradores
     + '<div class="plano"><h2>📣 Aviso pros compradores</h2>'
     + '<p class="sub" style="margin:0">Texto que aparece no aplicativo de '
@@ -1567,7 +1650,7 @@ const server = http.createServer(async (req, res) => {
       // ----- acoes do painel (v3.7): so o dono, logado -----
       const ROTAS_ADMIN_POST = ['/admin/conta/dias', '/admin/conta/bloquear',
         '/admin/notificacoes', '/admin/cupom/criar', '/admin/cupom/alternar',
-        '/admin/cupom/excluir', '/admin/aviso'];
+        '/admin/cupom/excluir', '/admin/aviso', '/admin/atualizacao'];
       if (req.method === 'POST' && ROTAS_ADMIN_POST.includes(url.pathname)) {
         if (!sessaoAdminValida(req)) {
           return sendHtml(res, 401, paginaLoginAdmin(
@@ -1695,6 +1778,41 @@ const server = http.createServer(async (req, res) => {
             ? '✅ Cupom ' + codigo + ' ativado.'
             : '⛔ Cupom ' + codigo + ' desativado: ninguém consegue usar '
               + 'até você ativar de novo.');
+        }
+
+        if (url.pathname === '/admin/atualizacao') {
+          // v3.9: versao mais nova do app (so o dono, logado; sem
+          // sessao ja respondeu 401 la em cima). Invalido = 400, nao salva.
+          const versaoApp = String(form.versao_app || '').trim();
+          const codigoTxt = String(form.versao_codigo_app || '').trim();
+          const linkDownload = String(form.link_download_app || '').trim();
+          if (!versaoAppValida(versaoApp)) {
+            return responder(null, 'Número da versão inválido: use o '
+              + 'formato X.Y ou X.Y.Z, por exemplo 3.9 ou 3.9.1.');
+          }
+          if (!/^\d+$/.test(codigoTxt)
+              || parseInt(codigoTxt, 10) <= 0
+              || parseInt(codigoTxt, 10) > 2147483647) {
+            return responder(null, 'Código da versão inválido: digite um '
+              + 'número inteiro positivo (3.9 = 21, próxima 22...).');
+          }
+          if (!linkDownloadValido(linkDownload)) {
+            return responder(null, 'Link de download inválido: digite um '
+              + 'link completo começando com http:// ou https://');
+          }
+          const codigoApp = parseInt(codigoTxt, 10);
+          db.config = Object.assign({}, db.config, {
+            versao_app: versaoApp,
+            versao_codigo_app: codigoApp,
+            link_download_app: linkDownload,
+            atualizacao_alterada_em: Date.now(),
+          });
+          salvar();
+          console.log('Painel: atualizacao do app salva: versao '
+            + versaoApp + ' (codigo ' + codigoApp + ')');
+          return responder('🔄 Atualização salva: versão ' + versaoApp
+            + ' (código ' + codigoApp + '). Quem tiver versão antiga '
+            + 'recebe o aviso ao abrir o aplicativo.');
         }
 
         if (url.pathname === '/admin/aviso') {
