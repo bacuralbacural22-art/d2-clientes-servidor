@@ -99,12 +99,12 @@
 // com as contas (a sessao/comprovante recria a conta, mas nao o backup);
 // o app reenvia sozinho na proxima alteracao/abertura.
 //
-// FUNCOES DO PAINEL DO DONO (v3.7): no /admin o dono pode aumentar ou
-// diminuir os dias de uma conta (+7/+30 rapidos ou modo escolhido
-// Aumentar/Diminuir/Definir total + quantidade digitada + botao Salvar;
-// Aumentar/Diminuir 1 a 3650, Definir total 0 a 3650 — total exato de
-// dias restantes, 0 vence na hora; diminuir alem de hoje deixa a
-// conta vencida, sem apagar nada; ajuste manual nao e pagamento e nao
+// FUNCOES DO PAINEL DO DONO (v3.7): no /admin o dono edita os dias de
+// uma conta so pelo campo da quantidade (ja preenchido com os dias
+// restantes) + botao Salvar: o numero digitado vira o total exato de
+// dias restantes (0 a 3650; 0 vence na hora, sem apagar nada; a rota
+// ainda aceita aumentar/diminuir de formularios antigos; ajuste
+// manual nao e pagamento e nao
 // entra no historico/receita), ver QUANTOS clientes cada comprador tem
 // (contagem tirada do backup na nuvem da conta, nos dois formatos:
 // lista antiga ou {clientes, servicos}; so a contagem aparece no
@@ -1390,11 +1390,6 @@ const ADMIN_CSS = '<style>'
   + 'button.menos{background:#6b4a1f}'
   + '.acoes input[type=number]{width:64px;padding:6px;font-size:14px}'
   + '.acoes form.form-salvar-dias{flex-wrap:wrap}'
-  + '.modos{display:inline-flex;flex-wrap:wrap;gap:4px}'
-  + '.modos label{display:inline-flex;align-items:center;gap:4px;'
-  + 'background:#241a21;border:1px solid #4a2b3d;border-radius:8px;'
-  + 'padding:6px 8px;font-size:13px;cursor:pointer}'
-  + '.modos input[type=radio]{width:16px;height:16px;margin:0}'
   + 'button.salvar-dias{font-size:15px;font-weight:bold;padding:8px 16px}'
   + 'textarea{width:100%;box-sizing:border-box;font-size:16px;padding:10px;'
   + 'border-radius:10px;border:1px solid #4a2b3d;background:#241a21;color:#fff;'
@@ -1458,10 +1453,6 @@ const ADMIN_CSS = '<style>'
   + '.acoes{min-width:0}'
   + '.acoes form.form-salvar-dias{display:grid;width:100%;'
   + 'grid-template-columns:1fr 96px;gap:8px}'
-  + '.acoes .modos{grid-column:1/-1;display:grid;'
-  + 'grid-template-columns:1fr 1fr 1fr;width:100%}'
-  + '.acoes .modos label{justify-content:center;text-align:center;'
-  + 'font-size:12px;padding:8px 4px}'
   + '.acoes input[type=number]{width:100%;box-sizing:border-box;'
   + 'font-size:16px;padding:10px}'
   + 'button.salvar-dias{width:100%;padding:10px 8px}'
@@ -1517,26 +1508,15 @@ function paginaPainelAdmin(url, aviso) {
     const dadosConfirmar = ' data-email="' + escaparHtml(c.email) + '"'
       + ' data-atual="' + c.dias_restantes + '"'
       + ' data-expira="' + (c.expira_em || 0) + '"';
-    const botaoDias = (dias, texto) => '<form method="POST" '
-      + 'action="/admin/conta/dias" class="form-dias"' + dadosConfirmar + '>'
-      + emailOculto
-      + '<input type="hidden" name="dias" value="' + dias + '">'
-      + '<input type="hidden" name="acao" value="aumentar">'
-      + '<button class="mini sec" type="submit">' + texto + '</button></form>';
+    // So o campo da quantidade (ja preenchido com os dias restantes)
+    // + Salvar: o numero digitado vira o total de dias restantes.
     return '<div class="acoes"><div class="editar-dias">✏️ Editar dias</div>'
-      + botaoDias(7, '➕7') + botaoDias(30, '➕30')
       + '<form method="POST" action="/admin/conta/dias" '
       + 'class="form-dias form-salvar-dias"' + dadosConfirmar + '>'
       + emailOculto
-      + '<span class="modos" role="radiogroup" '
-      + 'aria-label="O que fazer com os dias">'
-      + '<label><input type="radio" name="acao" value="aumentar">'
-      + '➕ Aumentar</label>'
-      + '<label><input type="radio" name="acao" value="diminuir">'
-      + '➖ Diminuir</label>'
-      + '<label><input type="radio" name="acao" value="definir" checked>'
-      + '🎯 Definir total</label></span>'
-      + '<input type="number" name="dias" min="0" max="3650" value="'
+      + '<input type="hidden" name="acao" value="definir">'
+      + '<input type="number" name="dias" min="0" max="3650" '
+      + 'inputmode="numeric" value="'
       + Math.max(0, c.dias_restantes || 0) + '" '
       + 'required aria-label="Quantidade de dias restantes">'
       + '<button class="salvar-dias" type="submit">💾 Salvar</button>'
@@ -1700,11 +1680,9 @@ function paginaPainelAdmin(url, aviso) {
     + '<p class="sub" style="margin:0 0 10px">👥 A coluna de clientes '
     + 'mostra quantos clientes cada comprador tem, pela cópia que o '
     + 'aplicativo dele guarda na nuvem (só a quantidade, sem ver os dados '
-    + 'deles). Pra mexer nos dias: escolha ➕ Aumentar, ➖ Diminuir ou '
-    + '🎯 Definir total (deixa exatamente aquela quantidade de dias '
-    + 'restantes; 0 vence na hora), digite a quantidade e toque em '
-    + '💾 Salvar. Diminuir além de hoje deixa a conta vencida, sem '
-    + 'apagar nada. '
+    + 'deles). Pra mexer nos dias: digite a quantidade de dias '
+    + 'restantes no campo da conta e toque em 💾 Salvar — o número '
+    + 'digitado vira o total (0 vence na hora, sem apagar nada). '
     + '🚫 Bloquear corta o acesso e impede o pagamento até desbloquear; '
     + 'desbloquear volta com o prazo que tinha.</p>'
     + '<form class="busca" method="GET" action="/admin">'
@@ -1865,13 +1843,11 @@ function paginaPainelAdmin(url, aviso) {
     + 'window.scrollTo(0,0);}'
     + 'links.forEach(function(a){a.addEventListener("click",function(ev){'
     + 'ev.preventDefault();mostrar(a.getAttribute("data-secao"));});});'
-    // Confirmar salvar dias (aumentar/diminuir/definir) como fica.
+    // Confirmar salvar dias (total digitado) como fica.
     + 'document.querySelectorAll("form.form-dias").forEach(function(f){'
     + 'f.addEventListener("submit",function(ev){'
-    + 'var marcado=f.querySelector("input[name=acao]:checked");'
-    + 'var botao=ev.submitter;'
-    + 'var acao=marcado?marcado.value:'
-    + '(botao&&botao.value?botao.value:"aumentar");'
+    + 'var campoAcao=f.querySelector("input[name=acao]");'
+    + 'var acao=campoAcao?campoAcao.value:"definir";'
     + 'var campo=f.querySelector("input[name=dias]");'
     + 'var dias=parseInt(campo&&campo.value,10);'
     + 'if(isNaN(dias)||dias<0||(acao!=="definir"&&dias<1)){return;}'
@@ -1884,7 +1860,7 @@ function paginaPainelAdmin(url, aviso) {
     + 'var resto=nova>agora?Math.max(0,'
     + 'Math.floor((nova-10800000)/DIA)-Math.floor((agora-10800000)/DIA)):0;'
     + 'var msg=(acao==="definir"'
-    + '?"Definir o total de dias restantes para "+dias'
+    + '?"Deixar o total de dias restantes em "+dias'
     + ':acao==="diminuir"?"Diminuir "+dias+" dia(s)":"Aumentar "+dias'
     + '+" dia(s)")+" da conta "+f.getAttribute("data-email")+"?\n"'
     + '+"Hoje restam "+atual+" dia(s). Vai ficar: "'
