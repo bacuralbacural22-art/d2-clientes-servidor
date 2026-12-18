@@ -482,8 +482,11 @@ function conferirComprovanteConta(token, contaId) {
 }
 
 // Se a lista do servidor foi apagada (disco temporario), restaura a licenca
-// a partir do comprovante assinado que o app apresenta. Nunca encurta uma
-// validade que o servidor ja conhece; so estende/restaura.
+// a partir do comprovante assinado que o app apresenta. SO restaura se o
+// aparelho nao existe mais no servidor: se ele existe, o servidor manda
+// (v5.4). Antes, um comprovante antigo com validade maior estendia a
+// licenca de volta — e desfazia a diminuicao de dias feita pelo dono no
+// painel assim que o app consultava o status.
 function restaurarDoComprovante(deviceId, token) {
   const comp = conferirComprovante(token, deviceId);
   if (!comp) return null;
@@ -496,10 +499,6 @@ function restaurarDoComprovante(deviceId, token) {
     db.licencas[deviceId] = lic;
     salvar();
     console.log('Licenca restaurada do comprovante:', deviceId);
-  } else if (comp.expira_em > (lic.expira_em || 0)) {
-    lic.expira_em = comp.expira_em;
-    lic.pagou = lic.pagou || comp.pagou;
-    salvar();
   }
   return lic;
 }
@@ -569,12 +568,12 @@ function contaDaSessao(sessaoToken, licencaToken) {
   } else {
     // Sessao emitida antes de uma redefinicao de senha: recusada.
     if ((dados.v || 0) !== (conta.sessao_versao || 0)) return null;
-    const comp = conferirComprovanteConta(licencaToken, conta.id);
-    if (comp && comp.expira_em > (conta.expira_em || 0)) {
-      conta.expira_em = comp.expira_em;
-      conta.pagou = conta.pagou || comp.pagou;
-      salvar();
-    }
+    // Conta existe no servidor: ela manda (v5.4). O comprovante antigo
+    // do app NAO estende a validade — era isso que desfazia a
+    // diminuicao de dias feita pelo dono no painel: o app consultava
+    // o status apresentando o comprovante velho (validade maior) e o
+    // servidor voltava a conta para os dias antigos. Comprovante so
+    // restaura conta que sumiu (ramo acima).
   }
   return conta;
 }
@@ -808,21 +807,24 @@ function validarCupom(codigoBruto, referencia, emailConta) {
   return { cupom, valor_final: valorFinal, desconto };
 }
 
-// Migra/funde a licenca do aparelho na conta (vale a maior validade, sem
-// perder dias) e vincula o aparelho a conta. So funde se o aparelho ainda
+// Vincula o aparelho a conta. Conta que ja tem validade no servidor
+// manda (v5.4): o aparelho acompanha a conta nos dois sentidos, para a
+// diminuicao de dias do painel valer na hora. So herda a validade do
+// aparelho quando a conta ainda nao tem nenhuma (conta nova migrando a
+// licenca do aparelho, sem perder dias). So vincula se o aparelho ainda
 // nao estiver vinculado a OUTRA conta.
 function vincularAparelho(conta, deviceId, licencaToken) {
   if (!deviceId) return;
   const lic = restaurarDoComprovante(deviceId, licencaToken) || db.licencas[deviceId];
   if (lic && (!lic.conta_email || lic.conta_email === conta.email)) {
-    if ((lic.expira_em || 0) > (conta.expira_em || 0)) {
+    if (!conta.expira_em && (lic.expira_em || 0) > 0) {
       conta.expira_em = lic.expira_em;
       conta.pagou = conta.pagou || lic.pagou;
     }
     lic.conta_email = conta.email;
-    // Aparelho vinculado enxerga a validade da conta nas proximas consultas.
-    lic.expira_em = Math.max(lic.expira_em || 0, conta.expira_em || 0);
-    lic.pagou = lic.pagou || conta.pagou;
+    // Aparelho vinculado enxerga exatamente a validade da conta.
+    lic.expira_em = conta.expira_em || 0;
+    lic.pagou = !!conta.pagou;
   } else if (!lic) {
     db.licencas[deviceId] = {
       device_id: deviceId, nome: '', criado_em: Date.now(),
@@ -929,11 +931,11 @@ function estenderLicencaConta(conta, dias) {
   const base = Math.max(Date.now(), conta.expira_em || 0);
   conta.expira_em = base + (dias || diasPlano()) * DIA_MS;
   conta.pagou = true;
-  // Mantem os aparelhos vinculados em sincronia.
+  // Mantem os aparelhos vinculados em sincronia (exatamente a conta).
   for (const id of Object.keys(db.licencas)) {
     const lic = db.licencas[id];
     if (lic.conta_email === conta.email) {
-      lic.expira_em = Math.max(lic.expira_em || 0, conta.expira_em);
+      lic.expira_em = conta.expira_em;
       lic.pagou = true;
     }
   }
@@ -2099,14 +2101,12 @@ const server = http.createServer(async (req, res) => {
             // apagar conta, backup nem historico.
             conta.expira_em = (conta.expira_em || agora) - dias * DIA_MS;
           }
-          // Aparelhos vinculados acompanham o novo prazo (igual nos
-          // dois sentidos, para a diminuicao valer tambem neles).
+          // Aparelhos vinculados acompanham o novo prazo exatamente
+          // (nos dois sentidos, para a diminuicao valer tambem neles).
           for (const id of Object.keys(db.licencas)) {
             const lic = db.licencas[id];
             if (lic.conta_email === conta.email) {
-              lic.expira_em = acao === 'aumentar'
-                ? Math.max(lic.expira_em || 0, conta.expira_em)
-                : conta.expira_em;
+              lic.expira_em = conta.expira_em;
             }
           }
           salvar();
