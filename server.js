@@ -1333,6 +1333,112 @@ function ipDoPedido(req) {
   return fwd || req.socket.remoteAddress || 'desconhecido';
 }
 
+
+// ---------- localizacao aproximada do comprador (cidade/UF) ----------
+// Escolha do Daniel (2026-12-18): cidade aproximada pela internet, sem
+// pedir permissao e sem GPS. Quando uma conta AUTENTICADA fala com o
+// servidor (login, status, sincronizar/backup), o IP da conexao e
+// resolvido em cidade/UF/pais pelo ip-api.com (gratuito, sem chave;
+// plano gratis so em HTTP e ~45 consultas/min). Cuidados:
+//  - roda em segundo plano: nunca segura a resposta ao aplicativo;
+//  - no maximo 1 consulta por conta a cada 6h, e so se o IP mudou ou
+//    a consulta esta velha; espacamento global de 1,5s entre consultas;
+//  - o IP em si NAO fica guardado: so um hash dele (pra saber se
+//    mudou), junto de cidade/UF/pais e da ultima vez vista;
+//  - IP privado/local nao gera consulta; falha/timeout e silencioso.
+const GEOIP_BASE = process.env.GEOIP_URL_BASE || 'http://ip-api.com/json/';
+const GEOIP_INTERVALO_MS = 6 * 60 * 60 * 1000;
+const geoEmAndamento = new Set();
+let geoUltimaConsulta = 0;
+
+function ipPublico(ip) {
+  let v = String(ip || '').trim().toLowerCase();
+  if (v.startsWith('::ffff:')) v = v.slice(7);
+  v = v.split('%')[0];
+  const m = v.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
+  if (m) {
+    const o = m.slice(1).map(Number);
+    if (o.some((n) => n > 255)) return null;
+    const [a, b] = o;
+    if (a === 0 || a === 10 || a === 127 || a >= 224) return null;
+    if (a === 169 && b === 254) return null;
+    if (a === 172 && b >= 16 && b <= 31) return null;
+    if (a === 192 && (b === 168 || b === 0)) return null;
+    if (a === 100 && b >= 64 && b <= 127) return null;
+    if (a === 198 && (b === 18 || b === 19 || b === 51)) return null;
+    if (a === 203 && b === 0) return null;
+    return v;
+  }
+  if (v.includes(':') && /^[0-9a-f:]+$/.test(v)) {
+    if (v === '::1' || v === '::') return null;
+    if (v.startsWith('fe8') || v.startsWith('fe9')
+        || v.startsWith('fea') || v.startsWith('feb')) return null;
+    if (v.startsWith('fc') || v.startsWith('fd')) return null;
+    return v;
+  }
+  return null;
+}
+
+function registrarLocalizacao(conta, req) {
+  try {
+    if (!conta || !conta.email) return;
+    const ip = ipPublico(ipDoPedido(req));
+    if (!ip) return;
+    const agora = Date.now();
+    const hash = crypto.createHash('sha256').update(ip).digest('hex').slice(0, 32);
+    const loc = conta.localizacao || null;
+    if (loc && loc.ip_hash === hash) {
+      // Mesmo IP: so atualiza o "visto em" de hora em hora, pra nao
+      // gravar no banco a cada abertura do aplicativo.
+      if (loc.cidade && agora - (loc.visto_em || 0) > 60 * 60 * 1000) {
+        loc.visto_em = agora;
+        salvar();
+      }
+      if (agora - (loc.consultado_em || 0) < GEOIP_INTERVALO_MS) return;
+    }
+    if (geoEmAndamento.has(conta.email)) return;
+    if (agora - geoUltimaConsulta < 1500) return; // tenta na proxima abertura
+    geoUltimaConsulta = agora;
+    geoEmAndamento.add(conta.email);
+    const urlGeo = GEOIP_BASE + encodeURIComponent(ip)
+      + '?fields=status,country,regionName,region,city';
+    const pedido = http.get(urlGeo, (resposta) => {
+      let corpo = '';
+      resposta.on('data', (c) => { corpo += c; });
+      resposta.on('end', () => {
+        geoEmAndamento.delete(conta.email);
+        let dados = null;
+        try { dados = JSON.parse(corpo); } catch (e) { dados = null; }
+        if (dados && dados.status === 'success' && dados.city) {
+          conta.localizacao = {
+            cidade: String(dados.city).slice(0, 80),
+            uf: String(dados.region || dados.regionName || '').slice(0, 40),
+            pais: String(dados.country === 'Brazil' ? 'Brasil' : (dados.country || '')).slice(0, 60),
+            visto_em: Date.now(),
+            consultado_em: Date.now(),
+            ip_hash: hash,
+          };
+        } else {
+          // Falha: marca a tentativa pra nao consultar de novo por 6h,
+          // mantendo a cidade anterior se ja havia uma.
+          conta.localizacao = Object.assign({}, loc || {}, {
+            consultado_em: Date.now(), ip_hash: hash,
+          });
+        }
+        salvar();
+      });
+    });
+    pedido.setTimeout(4000, () => pedido.destroy(new Error('timeout')));
+    pedido.on('error', () => {
+      geoEmAndamento.delete(conta.email);
+      conta.localizacao = Object.assign({}, loc || {}, {
+        consultado_em: Date.now(), ip_hash: hash,
+      });
+      salvar();
+    });
+  } catch (e) { /* localizacao nunca pode quebrar o aplicativo */ }
+}
+
 function escaparHtml(texto) {
   return String(texto == null ? '' : texto)
     .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
@@ -1431,6 +1537,15 @@ function dadosAdmin() {
       clientes_backup: backup ? backup.clientes : null,
       servicos_backup: backup ? backup.servicos : null,
       backup_em: backup ? backup.atualizado_em : null,
+      // Localizacao aproximada pela internet (cidade/UF/pais + visto
+      // em); null enquanto a conta nao abrir o aplicativo de novo.
+      localizacao: (conta.localizacao && conta.localizacao.cidade)
+        ? {
+          cidade: conta.localizacao.cidade,
+          uf: conta.localizacao.uf || '',
+          pais: conta.localizacao.pais || '',
+          visto_em: conta.localizacao.visto_em || null,
+        } : null,
     };
   }).sort((a, b) => (a.expira_em || 0) - (b.expira_em || 0));
   const totais = {
@@ -1468,6 +1583,18 @@ function dadosAdmin() {
       criado_em: c.criado_em || null,
     };
   }).sort((a, b) => (b.criado_em || 0) - (a.criado_em || 0));
+  // Compradores por cidade (localizacao aproximada), top 8.
+  const porCidade = {};
+  for (const c of contas) {
+    if (!c.localizacao) continue;
+    const chave = c.localizacao.cidade
+      + (c.localizacao.uf ? ' - ' + c.localizacao.uf : '');
+    porCidade[chave] = (porCidade[chave] || 0) + 1;
+  }
+  const cidadesCompradores = Object.keys(porCidade)
+    .map((nome) => ({ nome, contas: porCidade[nome] }))
+    .sort((a, b) => b.contas - a.contas || a.nome.localeCompare(b.nome))
+    .slice(0, 8);
   const avisoCfg = db.aviso_compradores || {};
   return {
     totais,
@@ -1494,6 +1621,7 @@ function dadosAdmin() {
     },
     notificacoes_dono_ativo: notificacoesDonoAtivas(),
     grafico: graficoCrescimento(),
+    cidades_compradores: cidadesCompradores,
     gerado_em: agora,
   };
 }
@@ -1792,6 +1920,18 @@ function paginaPainelAdmin(url, aviso) {
           + '</div>'
         : '');
   };
+  const celulaLocalizacao = (c) => {
+    if (!c.localizacao) {
+      return '<span class="pequeno">📍 localização ainda não vista</span>';
+    }
+    const visto = c.localizacao.visto_em
+      ? formatarDataHora(c.localizacao.visto_em) : '';
+    return '📍 ' + escaparHtml(c.localizacao.cidade)
+      + (c.localizacao.uf ? ' - ' + escaparHtml(c.localizacao.uf) : '')
+      + (visto
+        ? '<div class="pequeno">visto em ' + visto.slice(0, 5)
+          + ' ' + visto.slice(11) + '</div>' : '');
+  };
   const linhas = lista.map((c) => '<tr><td class="email" data-label="E-mail">'
     + escaparHtml(c.email) + '</td>'
     + '<td data-label="Situação"><span class="selo ' + c.situacao + '">'
@@ -1800,6 +1940,7 @@ function paginaPainelAdmin(url, aviso) {
     + (c.situacao === 'vencido' ? '-' : c.dias_restantes + ' dia(s)') + '</td>'
     + '<td class="nowrap" data-label="Vence em">' + formatarData(c.expira_em) + '</td>'
     + '<td data-label="Clientes do comprador">' + celulaClientes(c) + '</td>'
+    + '<td data-label="Localização">' + celulaLocalizacao(c) + '</td>'
     + '<td class="nowrap" data-label="Cadastro">' + formatarData(c.criado_em) + '</td>'
     + '<td data-label="Ações">' + acoesConta(c) + '</td></tr>').join('');
   const opcao = (valor, texto) => '<option value="' + valor + '"'
@@ -1909,6 +2050,17 @@ function paginaPainelAdmin(url, aviso) {
     + 'backups na nuvem, ' + dados.totais.contas_com_backup + ' de '
     + dados.totais.contas + ' conta(s) com backup)</div></div>'
     + '</div>'
+    + '<div class="plano"><h2>📍 Compradores por cidade</h2>'
+    + (dados.cidades_compradores.length
+      ? '<p class="sub" style="margin:0">'
+        + dados.cidades_compradores.map((cidade) =>
+          '📍 <b>' + escaparHtml(cidade.nome) + '</b> — ' + cidade.contas
+          + ' conta(s)').join('<br>')
+        + '</p>'
+      : '<p class="sub" style="margin:0">Ainda sem localização: ela '
+        + 'aparece quando cada comprador abrir o aplicativo de novo.</p>')
+    + '<p class="sub" style="margin:8px 0 0">Localização aproximada '
+    + 'pela internet, sem GPS — pode mostrar uma cidade vizinha.</p></div>'
     + '<div class="aviso">💡 A receita é uma <b>estimativa</b> pelos prazos '
     + '(assinantes ativos × preço), não é o extrato do Mercado Pago.</div>'
     + '<div class="plano"><h2>📈 Crescimento — contas novas por semana</h2>'
@@ -1929,7 +2081,9 @@ function paginaPainelAdmin(url, aviso) {
     + 'restantes no campo da conta e toque em 💾 Salvar — o número '
     + 'digitado vira o total (0 vence na hora, sem apagar nada). '
     + '🚫 Bloquear corta o acesso e impede o pagamento até desbloquear; '
-    + 'desbloquear volta com o prazo que tinha.</p>'
+    + 'desbloquear volta com o prazo que tinha. 📍 A localização é '
+    + 'aproximada pela internet do comprador (cidade/UF), sem GPS: '
+    + 'pode mostrar uma cidade vizinha.</p>'
     + '<form class="busca" method="GET" action="/admin">'
     + '<input type="hidden" name="secao" value="contas">'
     + '<input type="search" name="q" placeholder="Buscar por e-mail" value="'
@@ -1946,6 +2100,7 @@ function paginaPainelAdmin(url, aviso) {
       ? '<div class="tabela-rola"><table class="tabela-contas"><thead><tr>'
         + '<th>E-mail</th><th>Situação</th>'
         + '<th>Restam</th><th>Vence em</th><th>Clientes do comprador</th>'
+        + '<th>Localização</th>'
         + '<th>Cadastro</th><th>Ações</th></tr></thead><tbody>'
         + linhas + '</tbody></table></div>'
       : '<p>Nenhuma conta encontrada com esse filtro.</p>');
@@ -2854,6 +3009,7 @@ const server = http.createServer(async (req, res) => {
       }
       definirSenha(conta, senha);
       salvar();
+      registrarLocalizacao(conta, req);
       // Migra a licenca atual do aparelho (teste/pago) para a conta.
       vincularAparelho(conta, String(body.device_id || '').trim(), body.licenca_token);
       if (!conta.expira_em) {
@@ -2899,6 +3055,7 @@ const server = http.createServer(async (req, res) => {
       delete tentativasLogin[email];
       // Aparelho com validade maior (ex.: pagou sem conta) funde na conta.
       vincularAparelho(conta, String(body.device_id || '').trim(), body.licenca_token);
+      registrarLocalizacao(conta, req);
       return sendJson(res, 200, Object.assign(statusConta(conta), {
         sessao_token: assinarSessao(conta),
       }));
@@ -3009,6 +3166,7 @@ const server = http.createServer(async (req, res) => {
           codigo: 'sem_sessao',
         });
       }
+      registrarLocalizacao(conta, req);
       if (url.pathname === '/backup/baixar') {
         return sendJson(res, 200, {
           ok: true,
@@ -3069,6 +3227,7 @@ const server = http.createServer(async (req, res) => {
       const conta = contaDaSessao(body.sessao_token, body.licenca_token);
       if (conta) {
         if (deviceId) vincularAparelho(conta, deviceId, body.licenca_token);
+        registrarLocalizacao(conta, req);
         return sendJson(res, 200, statusConta(conta));
       }
       if (!deviceId) return sendJson(res, 400, { erro: 'device_id obrigatorio' });
@@ -3100,7 +3259,10 @@ const server = http.createServer(async (req, res) => {
       }
       const conta = contaDaSessao(
         url.searchParams.get('sessao_token'), url.searchParams.get('licenca_token'));
-      if (conta) return sendJson(res, 200, statusConta(conta));
+      if (conta) {
+        registrarLocalizacao(conta, req);
+        return sendJson(res, 200, statusConta(conta));
+      }
       const deviceId = String(url.searchParams.get('device_id') || '').trim();
       if (!deviceId) return sendJson(res, 400, { erro: 'device_id obrigatorio' });
       const lic = restaurarDoComprovante(deviceId, url.searchParams.get('licenca_token'))
