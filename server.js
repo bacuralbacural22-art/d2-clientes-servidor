@@ -12,7 +12,14 @@
 //                   guardado no licencas.json, nao mais o da variavel)
 //   BREVO_API_KEY   chave API do Brevo (envio do codigo de confirmacao)
 //   EMAIL_REMETENTE e-mail remetente verificado no Brevo
-//   ADMIN_SENHA     senha do painel do dono em /admin (quantos assinantes
+//   ADMIN_SENHA     senha inicial do painel do dono em /admin. Na tela
+//                   de entrada tem "Esqueci minha senha": um codigo de
+//                   6 digitos vai pro e-mail do dono (EMAIL_DONO ou
+//                   EMAIL_REMETENTE) e a nova senha fica guardada como
+//                   hash scrypt no estado (db.admin_senha). Depois de
+//                   redefinir, vale a senha guardada e a ADMIN_SENHA
+//                   deixa de valer (mudar a variavel nao troca a senha
+//                   de novo; use a recuperacao outra vez).
 //                   tem, situacao de cada conta). Sem ela, o painel fica
 //                   bloqueado. Nunca coloque a senha neste arquivo.
 //   DATABASE_URL    (recomendado) connection string do PostgreSQL gratis
@@ -219,6 +226,8 @@ function normalizarDb() {
   db.cupons = db.cupons || {}; // chave: codigo em maiusculas
   db.aviso_compradores = db.aviso_compradores || {};
   db.notificacoes_dono = db.notificacoes_dono || {};
+  // Senha do painel redefinida pela recuperacao (hash scrypt + salt).
+  db.admin_senha = db.admin_senha || {};
 }
 normalizarDb();
 function dbTemDados() {
@@ -610,7 +619,7 @@ function registrarFalhaLogin(email) {
 // Guardamos apenas o hash HMAC, nunca o codigo em texto puro.
 // CODIGO_VALIDADE_SEGUNDOS existe so para teste automatizado; padrao 10 min.
 const CODIGO_VALIDADE_MS = (parseInt(process.env.CODIGO_VALIDADE_SEGUNDOS || '600', 10) || 600) * 1000;
-const CODIGO_REENVIO_MS = 60 * 1000;
+const CODIGO_REENVIO_MS = (parseInt(process.env.CODIGO_REENVIO_SEGUNDOS || '60', 10) || 60) * 1000;
 const CODIGO_MAX_TENTATIVAS = 5;
 const CODIGO_MAX_ENVIOS_HORA = 5;
 const codigos = {};        // "email|finalidade" -> {hash, expira_em, tentativas, ultimo_envio}
@@ -1118,17 +1127,59 @@ async function processarPagamento(paymentId) {
 
 
 // ---------- painel do dono (/admin) ----------
-// So o dono entra, com a senha da variavel ADMIN_SENHA. A sessao vai num
-// cookie assinado (HMAC com chave derivada da propria senha: trocou a
-// senha, as sessoes antigas param de valer), httpOnly, 8 horas.
+// So o dono entra. A senha inicial e a da variavel ADMIN_SENHA; na tela
+// de entrada, "Esqueci minha senha" manda um codigo de 6 digitos pro
+// e-mail do dono e a nova senha fica guardada como hash scrypt em
+// db.admin_senha. Depois de redefinir, vale SO a senha guardada (a
+// ADMIN_SENHA deixa de valer, para nao confundir). A sessao vai num
+// cookie assinado (HMAC com chave derivada da senha vigente + versao:
+// trocou a senha, as sessoes antigas param de valer), httpOnly, 8 horas.
 const ADMIN_SESSAO_MS = 8 * 60 * 60 * 1000;
 const ADMIN_MAX_TENTATIVAS = 5;
 const ADMIN_BLOQUEIO_MS = 10 * 60 * 1000;
 const tentativasAdmin = {}; // ip -> {n, ate}
+const enviosRecuperacaoAdmin = {}; // ip -> [timestamps na ultima hora]
+
+function senhaAdminGuardada() {
+  const g = db.admin_senha || {};
+  return (g.salt && g.hash) ? g : null;
+}
+
+function painelConfigurado() {
+  return !!(ADMIN_SENHA || senhaAdminGuardada());
+}
+
+// E-mail que recebe o codigo de recuperacao e os avisos do dono.
+function emailDonoDestino() {
+  if (EMAIL_DONO && EMAIL_RE.test(EMAIL_DONO)) return EMAIL_DONO;
+  return EMAIL_REMETENTE;
+}
+
+// d•••@gmail.com — pista do destino sem mostrar o e-mail inteiro.
+function mascararEmail(email) {
+  const e = String(email || '');
+  const i = e.indexOf('@');
+  if (i < 1) return 'seu e-mail';
+  return e[0] + '•••' + e.slice(i);
+}
+
+function definirSenhaAdmin(novaSenha) {
+  const salt = crypto.randomBytes(16).toString('hex');
+  db.admin_senha = {
+    salt,
+    hash: hashSenha(novaSenha, salt),
+    sessao_versao: ((db.admin_senha || {}).sessao_versao || 0) + 1,
+    alterada_em: Date.now(),
+  };
+  salvar();
+}
 
 function chaveAdmin() {
+  const g = senhaAdminGuardada();
+  const base = g ? ('guardada:' + g.hash + ':' + (g.sessao_versao || 0))
+    : ('env:' + ADMIN_SENHA);
   return crypto.createHmac('sha256', CHAVE_ASSINATURA)
-    .update('admin:' + ADMIN_SENHA).digest();
+    .update('admin:' + base).digest();
 }
 
 function assinarSessaoAdmin() {
@@ -1140,7 +1191,7 @@ function assinarSessaoAdmin() {
 }
 
 function sessaoAdminValida(req) {
-  if (!ADMIN_SENHA) return false;
+  if (!painelConfigurado()) return false;
   try {
     const cookies = {};
     for (const parte of String(req.headers.cookie || '').split(';')) {
@@ -1160,8 +1211,15 @@ function sessaoAdminValida(req) {
   } catch (e) { return false; }
 }
 
-// Comparacao em tempo constante (hash dos dois lados, mesmo tamanho).
+// Comparacao em tempo constante. Com senha guardada (recuperacao),
+// confere o hash scrypt; senao, a senha da variavel ADMIN_SENHA.
 function senhaAdminConfere(digitada) {
+  const g = senhaAdminGuardada();
+  if (g) {
+    const a = Buffer.from(hashSenha(String(digitada || ''), g.salt), 'hex');
+    const b = Buffer.from(g.hash, 'hex');
+    return a.length === b.length && crypto.timingSafeEqual(a, b);
+  }
   const a = crypto.createHash('sha256').update(String(digitada || '')).digest();
   const b = crypto.createHash('sha256').update(ADMIN_SENHA).digest();
   return crypto.timingSafeEqual(a, b);
@@ -1476,17 +1534,50 @@ function sendHtml(res, code, html, extraHeaders) {
   res.end(html);
 }
 
-function paginaLoginAdmin(mensagemErro) {
+function paginaLoginAdmin(mensagemErro, mensagemOk) {
   return paginaAdmin('Painel do dono — D2STREAMING Clientes',
     '<div class="login"><h1>🔐 Painel do dono</h1>'
     + '<p class="sub">D2STREAMING Clientes — quantos assinantes você tem</p>'
     + (mensagemErro ? '<div class="erro">' + escaparHtml(mensagemErro) + '</div>' : '')
+    + (mensagemOk ? '<div class="aviso">' + escaparHtml(mensagemOk) + '</div>' : '')
     + '<form method="POST" action="/admin/login">'
     + '<input type="password" name="senha" placeholder="Senha do painel" '
     + 'autocomplete="current-password" autofocus required>'
     + '<button type="submit">Entrar</button></form>'
-    + '<p class="rodape">Só o dono entra aqui. A senha é a que você colocou '
-    + 'na variável ADMIN_SENHA no Render.</p></div>');
+    + '<p class="rodape" style="text-align:center">'
+    + '<a href="/admin/recuperar">Esqueci minha senha</a></p>'
+    + '<p class="rodape">Só o dono entra aqui. '
+    + (senhaAdminGuardada()
+      ? 'A senha é a que você definiu na recuperação de senha.'
+      : 'A senha é a que você colocou na variável ADMIN_SENHA no Render.')
+    + '</p></div>');
+}
+
+function paginaRecuperarAdmin(mensagemErro, mensagemOk) {
+  const destino = emailDonoDestino();
+  return paginaAdmin('Recuperar senha — Painel do dono',
+    '<div class="login"><h1>🔑 Recuperar senha</h1>'
+    + '<p class="sub">Painel do dono — D2STREAMING Clientes</p>'
+    + (mensagemErro ? '<div class="erro">' + escaparHtml(mensagemErro) + '</div>' : '')
+    + (mensagemOk ? '<div class="aviso">' + escaparHtml(mensagemOk) + '</div>' : '')
+    + '<p class="rodape" style="margin-top:0"><b>Passo 1:</b> peça o código. '
+    + 'Ele vai pro seu e-mail'
+    + (destino ? ' (<b>' + escaparHtml(mascararEmail(destino)) + '</b>)' : '')
+    + ' e vale por 10 minutos. Confira também a caixa de spam.</p>'
+    + '<form method="POST" action="/admin/recuperar/enviar">'
+    + '<button type="submit">📧 Enviar código pro meu e-mail</button></form>'
+    + '<p class="rodape"><b>Passo 2:</b> digite o código que chegou e a '
+    + 'nova senha do painel (pelo menos 8 caracteres).</p>'
+    + '<form method="POST" action="/admin/recuperar/redefinir">'
+    + '<input type="text" name="codigo" placeholder="Código de 6 números" '
+    + 'inputmode="numeric" autocomplete="one-time-code" maxlength="6" required>'
+    + '<input type="password" name="nova_senha" placeholder="Nova senha" '
+    + 'autocomplete="new-password" required>'
+    + '<input type="password" name="confirmar_senha" '
+    + 'placeholder="Repita a nova senha" autocomplete="new-password" required>'
+    + '<button type="submit">💾 Salvar nova senha</button></form>'
+    + '<p class="rodape" style="text-align:center">'
+    + '<a href="/admin">← Voltar pra tela de entrada</a></p></div>');
 }
 
 function paginaPainelAdmin(url, aviso) {
@@ -1827,6 +1918,16 @@ function paginaPainelAdmin(url, aviso) {
     + '<button class="sec" type="submit">'
     + (dados.notificacoes_dono_ativo ? 'Desligar avisos' : 'Ligar avisos')
     + '</button></form></div>'
+    + '<div class="plano"><h2>🔐 Senha do painel</h2>'
+    + '<p class="sub" style="margin:0">Esqueceu a senha? Na tela de entrada '
+    + 'do painel tem <b>Esqueci minha senha</b>: um código vai pro seu '
+    + 'e-mail e você define uma nova. '
+    + (senhaAdminGuardada()
+      ? 'Hoje vale a senha que você definiu na recuperação — a variável '
+        + 'ADMIN_SENHA do Render não vale mais.'
+      : 'Hoje vale a senha da variável ADMIN_SENHA do Render; depois da '
+        + 'primeira recuperação, passa a valer só a nova senha.')
+    + '</p></div>'
     + '<p class="rodape">Se o servidor reiniciar e apagar a lista (plano '
     + 'grátis do Render), as contas voltam a aparecer conforme cada '
     + 'comprador abre o aplicativo — mas histórico, cupons, aviso e '
@@ -1941,14 +2042,14 @@ const server = http.createServer(async (req, res) => {
             ? 'configurado, mas com erro de conexao (usando arquivo local).'
             : 'ainda nao configurado (contas no arquivo local).') +
         '</p><p>Painel do dono (/admin): ' +
-        (ADMIN_SENHA ? 'ativo.' : 'ainda nao configurado.') + '</p>');
+        (painelConfigurado() ? 'ativo.' : 'ainda nao configurado.') + '</p>');
       return;
     }
 
 
     // ----- painel do dono (/admin) -----
     if (url.pathname === '/admin' || url.pathname.startsWith('/admin/')) {
-      if (!ADMIN_SENHA) {
+      if (!painelConfigurado()) {
         if (url.pathname === '/admin/dados') {
           return sendJson(res, 503, {
             erro: 'O painel do dono ainda não foi configurado (falta a variável ADMIN_SENHA no servidor).',
@@ -1960,6 +2061,108 @@ const server = http.createServer(async (req, res) => {
           + '<div class="aviso">O painel ainda não foi configurado. '
           + 'Adicione a variável <b>ADMIN_SENHA</b> no Render (Environment), '
           + 'com uma senha inventada por você, e salve para o servidor reiniciar.</div></div>'));
+      }
+      // ----- recuperacao da senha do painel (antes de entrar) -----
+      if (req.method === 'GET' && url.pathname === '/admin/recuperar') {
+        return sendHtml(res, 200, paginaRecuperarAdmin('', ''));
+      }
+      if (req.method === 'POST' && url.pathname === '/admin/recuperar/enviar') {
+        const destino = emailDonoDestino();
+        if (!EMAIL_CONFIGURADO && !MODO_TESTE) {
+          return sendHtml(res, 503, paginaRecuperarAdmin(
+            'O envio de e-mail da recuperação ainda não está configurado '
+            + 'neste servidor. Nesse caso, troque a senha na variável '
+            + 'ADMIN_SENHA no Render (Environment) e salve para reiniciar.', ''));
+        }
+        if (!destino || !EMAIL_RE.test(destino)) {
+          return sendHtml(res, 503, paginaRecuperarAdmin(
+            'Não há um e-mail do dono configurado para receber o código. '
+            + 'Confira as variáveis EMAIL_DONO / EMAIL_REMETENTE no Render.', ''));
+        }
+        const ip = ipDoPedido(req);
+        const agora = Date.now();
+        const anterior = codigos[destino + '|admin-recuperar'];
+        if (anterior && agora - anterior.ultimo_envio < CODIGO_REENVIO_MS) {
+          const espera = Math.ceil(
+            (CODIGO_REENVIO_MS - (agora - anterior.ultimo_envio)) / 1000);
+          return sendHtml(res, 429, paginaRecuperarAdmin(
+            'Aguarde ' + espera + 's para pedir outro código.', ''));
+        }
+        const enviosEmail = (enviosCodigo[destino] || [])
+          .filter((t) => agora - t < 60 * 60 * 1000);
+        enviosCodigo[destino] = enviosEmail;
+        const enviosIp = (enviosRecuperacaoAdmin[ip] || [])
+          .filter((t) => agora - t < 60 * 60 * 1000);
+        enviosRecuperacaoAdmin[ip] = enviosIp;
+        if (enviosEmail.length >= CODIGO_MAX_ENVIOS_HORA
+            || enviosIp.length >= CODIGO_MAX_ENVIOS_HORA) {
+          return sendHtml(res, 429, paginaRecuperarAdmin(
+            'Muitos códigos pedidos. Aguarde uma hora e tente de novo.', ''));
+        }
+        const codigo = gerarCodigo(destino, 'admin-recuperar');
+        enviosRecuperacaoAdmin[ip].push(agora);
+        if (!EMAIL_CONFIGURADO) {
+          // Modo teste (local): codigo so no console, nunca na resposta.
+          console.log('[MODO TESTE] Codigo de recuperacao do painel para '
+            + destino + ': ' + codigo);
+          return sendHtml(res, 200, paginaRecuperarAdmin('',
+            'Código gerado (modo teste). Digite ele no passo 2.'));
+        }
+        try {
+          await enviarEmailBrevo(destino,
+            'Código para recuperar a senha do painel — D2STREAMING Clientes',
+            'Olá!\n'
+            + 'Seu código para definir uma nova senha do painel do dono é '
+            + codigo + '.\n'
+            + 'Vale por 10 minutos. Digite ele na tela de recuperação do painel.\n'
+            + 'Se não foi você que pediu, ignore este e-mail — sua senha continua a mesma.');
+        } catch (e) {
+          delete codigos[destino + '|admin-recuperar'];
+          enviosCodigo[destino] = (enviosCodigo[destino] || []).slice(0, -1);
+          enviosRecuperacaoAdmin[ip] = enviosRecuperacaoAdmin[ip].slice(0, -1);
+          console.error('Erro enviando codigo de recuperacao do painel:', e.message);
+          return sendHtml(res, 502, paginaRecuperarAdmin(
+            'Não consegui enviar o código pro seu e-mail agora. '
+            + 'Confira e tente de novo daqui a pouco.', ''));
+        }
+        console.log('Codigo de recuperacao do painel enviado pro e-mail do dono.');
+        return sendHtml(res, 200, paginaRecuperarAdmin('',
+          'Código enviado pro seu e-mail (' + mascararEmail(destino)
+          + '). Confira a caixa de entrada e o spam, e digite ele no passo 2.'));
+      }
+      if (req.method === 'POST' && url.pathname === '/admin/recuperar/redefinir') {
+        const destino = emailDonoDestino();
+        const form = await readForm(req);
+        const novaSenha = String(form.nova_senha || '');
+        const confirmar = String(form.confirmar_senha || '');
+        if (novaSenha.length < 8) {
+          return sendHtml(res, 400, paginaRecuperarAdmin(
+            'A nova senha precisa ter pelo menos 8 caracteres.', ''));
+        }
+        if (novaSenha !== confirmar) {
+          return sendHtml(res, 400, paginaRecuperarAdmin(
+            'As duas senhas não conferem. Digite a mesma senha nos dois campos.', ''));
+        }
+        if (!destino || !EMAIL_RE.test(destino)) {
+          return sendHtml(res, 503, paginaRecuperarAdmin(
+            'Não há um e-mail do dono configurado. Confira as variáveis '
+            + 'EMAIL_DONO / EMAIL_REMETENTE no Render.', ''));
+        }
+        const erroCodigo = conferirCodigo(destino, 'admin-recuperar', form.codigo);
+        if (erroCodigo) {
+          return sendHtml(res, erroCodigo.http, paginaRecuperarAdmin(
+            erroCodigo.erro.replace('"Reenviar código"', '"Enviar código"'), ''));
+        }
+        definirSenhaAdmin(novaSenha);
+        delete tentativasAdmin[ipDoPedido(req)];
+        console.log('Senha do painel redefinida pela recuperacao por e-mail.');
+        notificarDono('🔐 Senha do painel foi alterada',
+          'A senha do painel do dono foi redefinida pela recuperação por '
+          + 'e-mail. Se não foi você, entre no painel e troque de novo '
+          + 'pelo "Esqueci minha senha" agora mesmo.');
+        return sendHtml(res, 200, paginaLoginAdmin('',
+          '✅ Senha nova salva! Entre com a nova senha. '
+          + 'As sessões antigas do painel foram encerradas.'));
       }
       if (req.method === 'POST' && url.pathname === '/admin/login') {
         const ip = ipDoPedido(req);
@@ -2756,7 +2959,7 @@ server.listen(PORT, () => {
     (MODO_TESTE ? ' (MODO TESTE - Pix ficticio)' : ' (producao, Mercado Pago)') +
     (EMAIL_CONFIGURADO ? ' | codigo por e-mail: Brevo configurado'
       : ' | codigo por e-mail: NAO configurado (BREVO_API_KEY/EMAIL_REMETENTE)')
-    + (ADMIN_SENHA ? ' | painel /admin: ativo'
+    + (painelConfigurado() ? ' | painel /admin: ativo'
       : ' | painel /admin: NAO configurado (ADMIN_SENHA)')
     + ' | banco de dados: ' + bancoEstado);
 });
