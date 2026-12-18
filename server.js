@@ -99,8 +99,14 @@
 // com as contas (a sessao/comprovante recria a conta, mas nao o backup);
 // o app reenvia sozinho na proxima alteracao/abertura.
 //
-// FUNCOES DO PAINEL DO DONO (v3.7): no /admin o dono pode dar dias de
-// presente (+7/+30/quantidade digitada, so adicionar, 1 a 366) e
+// FUNCOES DO PAINEL DO DONO (v3.7): no /admin o dono pode aumentar ou
+// diminuir os dias de uma conta (+7/+30 rapidos ou quantidade digitada
+// com botoes Aumentar/Diminuir, 1 a 3650; diminuir alem de hoje deixa a
+// conta vencida, sem apagar nada; ajuste manual nao e pagamento e nao
+// entra no historico/receita), ver QUANTOS clientes cada comprador tem
+// (contagem tirada do backup na nuvem da conta, nos dois formatos:
+// lista antiga ou {clientes, servicos}; so a contagem aparece no
+// painel, nunca nome/senha/dado dos clientes do comprador) e
 // bloquear/desbloquear contas (conta.bloqueada; o status vira
 // "bloqueado", o login continua respondendo 200 com sessao valida para o
 // app mostrar a tela de bloqueio, e o /pagar recusa com 403
@@ -1180,8 +1186,31 @@ function formatarReais(valor) {
   return 'R$ ' + valor.toFixed(2).replace('.', ',');
 }
 
-// Dados do painel: SO assinatura (e-mail, situacao, prazos). Nunca senha,
-// token, chave ou backup de clientes.
+// Dados do painel: assinatura (e-mail, situacao, prazos) e a CONTAGEM
+// de clientes/servicos do backup na nuvem de cada comprador. Nunca
+// senha, token, chave nem o conteudo do backup (nome/senha dos
+// clientes do comprador nao aparecem no painel nem em log).
+function contagemBackup(conta) {
+  const b = conta && conta.backup;
+  if (!b || !b.dados) return null;
+  let parsed = null;
+  try { parsed = JSON.parse(b.dados); } catch (e) { parsed = null; }
+  if (Array.isArray(parsed)) {
+    return { clientes: parsed.length, servicos: null,
+      atualizado_em: b.atualizado_em || null };
+  }
+  if (parsed && typeof parsed === 'object' && Array.isArray(parsed.clientes)) {
+    return { clientes: parsed.clientes.length,
+      servicos: Array.isArray(parsed.servicos) ? parsed.servicos.length : null,
+      atualizado_em: b.atualizado_em || null };
+  }
+  // Backup ilegivel: usa a contagem guardada no envio, se houver.
+  if (Number.isFinite(b.clientes)) {
+    return { clientes: b.clientes, servicos: null,
+      atualizado_em: b.atualizado_em || null };
+  }
+  return null;
+}
 function formatarDataHora(ms) {
   if (!ms) return '-';
   const d = new Date(ms);
@@ -1224,6 +1253,7 @@ function dadosAdmin() {
     const expira = conta.expira_em || 0;
     const situacao = conta.bloqueada ? 'bloqueado'
       : (expira > agora ? (conta.pagou ? 'ativo' : 'teste') : 'vencido');
+    const backup = contagemBackup(conta);
     return {
       email: conta.email || email,
       situacao,
@@ -1232,6 +1262,10 @@ function dadosAdmin() {
       horas_restantes: horasRestantesDe(expira, agora),
       expira_em: expira || null,
       criado_em: conta.criado_em || null,
+      // So contagens do backup na nuvem (null = sem backup ainda).
+      clientes_backup: backup ? backup.clientes : null,
+      servicos_backup: backup ? backup.servicos : null,
+      backup_em: backup ? backup.atualizado_em : null,
     };
   }).sort((a, b) => (a.expira_em || 0) - (b.expira_em || 0));
   const totais = {
@@ -1240,6 +1274,11 @@ function dadosAdmin() {
     ativos: contas.filter((c) => c.situacao === 'ativo').length,
     vencidos: contas.filter((c) => c.situacao === 'vencido').length,
     bloqueadas: contas.filter((c) => c.situacao === 'bloqueado').length,
+    // Soma dos clientes de todos os compradores, so das contas que ja
+    // tem backup na nuvem (quem nao tem fica fora da soma).
+    clientes_compradores: contas.reduce(
+      (acc, c) => acc + (c.clientes_backup || 0), 0),
+    contas_com_backup: contas.filter((c) => c.clientes_backup !== null).length,
   };
   // Historico de pagamentos (v3.7): mais recentes primeiro, exibicao
   // limitada; totais do mes atual e do mes anterior pelo relogio do
@@ -1343,6 +1382,7 @@ const ADMIN_CSS = '<style>'
   + '.acoes form{display:inline-flex;gap:4px;align-items:center;margin:0}'
   + 'button.mini{font-size:13px;padding:6px 10px}'
   + 'button.perigo{background:#8a2447}'
+  + 'button.menos{background:#6b4a1f}'
   + '.acoes input[type=number]{width:64px;padding:6px;font-size:14px}'
   + 'textarea{width:100%;box-sizing:border-box;font-size:16px;padding:10px;'
   + 'border-radius:10px;border:1px solid #4a2b3d;background:#241a21;color:#fff;'
@@ -1435,20 +1475,31 @@ function paginaPainelAdmin(url, aviso) {
     ativo: '✅ Ativo pago', teste: '🎁 Teste grátis',
     vencido: '⛔ Vencido', bloqueado: '🚫 Bloqueada',
   };
-  // Acoes por conta (v3.7): dar dias (+7/+30/digitado) e bloquear.
+  // Acoes por conta (v3.7): aumentar/diminuir dias e bloquear. O
+  // confirmar mostra e-mail, dias atuais e como fica (data-atual /
+  // data-expira alimentam o script no fim da pagina).
   const acoesConta = (c) => {
     const emailOculto = '<input type="hidden" name="email" value="'
       + escaparHtml(c.email) + '">';
+    const dadosConfirmar = ' data-email="' + escaparHtml(c.email) + '"'
+      + ' data-atual="' + c.dias_restantes + '"'
+      + ' data-expira="' + (c.expira_em || 0) + '"';
     const botaoDias = (dias, texto) => '<form method="POST" '
-      + 'action="/admin/conta/dias">' + emailOculto
+      + 'action="/admin/conta/dias" class="form-dias"' + dadosConfirmar + '>'
+      + emailOculto
       + '<input type="hidden" name="dias" value="' + dias + '">'
+      + '<input type="hidden" name="acao" value="aumentar">'
       + '<button class="mini sec" type="submit">' + texto + '</button></form>';
     return '<div class="acoes">'
-      + botaoDias(7, '🎁 +7') + botaoDias(30, '🎁 +30')
-      + '<form method="POST" action="/admin/conta/dias">' + emailOculto
-      + '<input type="number" name="dias" min="1" max="366" '
-      + 'placeholder="dias" required>'
-      + '<button class="mini sec" type="submit">Dar dias</button></form>'
+      + botaoDias(7, '➕7') + botaoDias(30, '➕30')
+      + '<form method="POST" action="/admin/conta/dias" class="form-dias"'
+      + dadosConfirmar + '>' + emailOculto
+      + '<input type="number" name="dias" min="1" max="3650" value="30" '
+      + 'required aria-label="Quantidade de dias">'
+      + '<button class="mini" type="submit" name="acao" value="aumentar">'
+      + '➕ Aumentar</button>'
+      + '<button class="mini menos" type="submit" name="acao" '
+      + 'value="diminuir">➖ Diminuir</button></form>'
       + (c.bloqueada
         ? '<form method="POST" action="/admin/conta/bloquear" '
           + 'onsubmit="return confirm(\'Desbloquear esta conta? '
@@ -1463,10 +1514,23 @@ function paginaPainelAdmin(url, aviso) {
           + '<button class="mini perigo" type="submit">🚫 Bloquear</button></form>')
       + '</div>';
   };
+  const celulaClientes = (c) => {
+    if (c.clientes_backup === null) {
+      return '<span class="pequeno">sem backup na nuvem ainda</span>';
+    }
+    return '👥 <b>' + c.clientes_backup + '</b> cliente(s)'
+      + (c.servicos_backup !== null
+        ? ' • 🛠️ ' + c.servicos_backup + ' serviço(s)' : '')
+      + (c.backup_em
+        ? '<div class="pequeno">backup de ' + formatarDataHora(c.backup_em)
+          + '</div>'
+        : '');
+  };
   const linhas = lista.map((c) => '<tr><td>' + escaparHtml(c.email) + '</td>'
     + '<td><span class="selo ' + c.situacao + '">' + rotulo[c.situacao] + '</span></td>'
     + '<td>' + (c.situacao === 'vencido' ? '-' : c.dias_restantes + ' dia(s)') + '</td>'
     + '<td>' + formatarData(c.expira_em) + '</td>'
+    + '<td>' + celulaClientes(c) + '</td>'
     + '<td>' + formatarData(c.criado_em) + '</td>'
     + '<td>' + acoesConta(c) + '</td></tr>').join('');
   const opcao = (valor, texto) => '<option value="' + valor + '"'
@@ -1571,6 +1635,10 @@ function paginaPainelAdmin(url, aviso) {
     + '<div class="r">💰 recebido neste mês (Pix aprovados)</div></div>'
     + '<div class="cartao"><div class="n">' + formatarReais(dados.recebido_mes_anterior) + '</div>'
     + '<div class="r">💰 recebido no mês anterior</div></div>'
+    + '<div class="cartao"><div class="n">' + dados.totais.clientes_compradores + '</div>'
+    + '<div class="r">👥 clientes de todos os compradores (soma dos '
+    + 'backups na nuvem, ' + dados.totais.contas_com_backup + ' de '
+    + dados.totais.contas + ' conta(s) com backup)</div></div>'
     + '</div>'
     + '<div class="aviso">💡 A receita é uma <b>estimativa</b> pelos prazos '
     + '(assinantes ativos × preço), não é o extrato do Mercado Pago.</div>'
@@ -1585,9 +1653,13 @@ function paginaPainelAdmin(url, aviso) {
 
   const secContas =
     '<h2 style="font-size:20px;margin:0 0 8px">👥 Contas</h2>'
-    + '<p class="sub" style="margin:0 0 10px">🎁 Dar dias estende o prazo '
-    + 'na hora (só adiciona). 🚫 Bloquear corta o acesso e impede o '
-    + 'pagamento até desbloquear; desbloquear volta com o prazo que tinha.</p>'
+    + '<p class="sub" style="margin:0 0 10px">👥 A coluna de clientes '
+    + 'mostra quantos clientes cada comprador tem, pela cópia que o '
+    + 'aplicativo dele guarda na nuvem (só a quantidade, sem ver os dados '
+    + 'deles). ➕ Aumentar / ➖ Diminuir mexe nos dias da conta na hora — '
+    + 'diminuir além de hoje deixa a conta vencida, sem apagar nada. '
+    + '🚫 Bloquear corta o acesso e impede o pagamento até desbloquear; '
+    + 'desbloquear volta com o prazo que tinha.</p>'
     + '<form class="busca" method="GET" action="/admin">'
     + '<input type="hidden" name="secao" value="contas">'
     + '<input type="search" name="q" placeholder="Buscar por e-mail" value="'
@@ -1602,7 +1674,8 @@ function paginaPainelAdmin(url, aviso) {
     + ' conta(s), ordenadas pelo vencimento (quem vence primeiro, no topo).</p>'
     + (lista.length
       ? '<div class="tabela-rola"><table><tr><th>E-mail</th><th>Situação</th>'
-        + '<th>Restam</th><th>Vence em</th><th>Cadastro</th><th>Ações</th></tr>'
+        + '<th>Restam</th><th>Vence em</th><th>Clientes do comprador</th>'
+        + '<th>Cadastro</th><th>Ações</th></tr>'
         + linhas + '</table></div>'
       : '<p>Nenhuma conta encontrada com esse filtro.</p>');
 
@@ -1744,6 +1817,28 @@ function paginaPainelAdmin(url, aviso) {
     + 'window.scrollTo(0,0);}'
     + 'links.forEach(function(a){a.addEventListener("click",function(ev){'
     + 'ev.preventDefault();mostrar(a.getAttribute("data-secao"));});});'
+    // Confirmar aumentar/diminuir dias mostrando como fica.
+    + 'document.querySelectorAll("form.form-dias").forEach(function(f){'
+    + 'f.addEventListener("submit",function(ev){'
+    + 'var botao=ev.submitter;'
+    + 'var acao=botao&&botao.value?botao.value:"aumentar";'
+    + 'var campo=f.querySelector("input[name=dias]");'
+    + 'var dias=parseInt(campo&&campo.value,10);'
+    + 'if(!dias||dias<1){return;}'
+    + 'var atual=parseInt(f.getAttribute("data-atual"),10)||0;'
+    + 'var expira=parseInt(f.getAttribute("data-expira"),10)||0;'
+    + 'var agora=Date.now(),DIA=86400000;'
+    + 'var nova=acao==="diminuir"'
+    + '?(expira||agora)-dias*DIA:Math.max(agora,expira)+dias*DIA;'
+    + 'var data=new Date(nova).toLocaleDateString("pt-BR");'
+    + 'var resto=nova>agora?Math.max(0,'
+    + 'Math.floor((nova-10800000)/DIA)-Math.floor((agora-10800000)/DIA)):0;'
+    + 'var msg=(acao==="diminuir"?"Diminuir ":"Aumentar ")+dias'
+    + '+" dia(s) da conta "+f.getAttribute("data-email")+"?\n"'
+    + '+"Hoje restam "+atual+" dia(s). Vai ficar: "'
+    + '+(nova>agora?resto+" dia(s), vencendo em "+data'
+    + ':"VENCIDA (sem acesso ate pagar ou voce aumentar)");'
+    + 'if(!confirm(msg)){ev.preventDefault();}});});'
     + '})();</script>';
 
   return paginaAdmin('Painel do dono — D2STREAMING Clientes',
@@ -1945,23 +2040,53 @@ const server = http.createServer(async (req, res) => {
           const email = normalizarEmail(form.email);
           const conta = db.contas[email];
           const dias = parseInt(form.dias, 10);
+          // acao ausente = aumentar (formularios antigos); qualquer
+          // outro valor que nao seja aumentar/diminuir e recusado.
+          const acao = form.acao === undefined || form.acao === ''
+            ? 'aumentar' : form.acao;
           if (!conta) return responder(null, 'Conta não encontrada: ' + email);
-          if (!Number.isFinite(dias) || dias < 1 || dias > 366) {
-            return responder(null,
-              'Dias inválidos: digite um número de 1 a 366 (só dá para adicionar).');
+          if (acao !== 'aumentar' && acao !== 'diminuir') {
+            return responder(null, 'Ação inválida: use Aumentar ou Diminuir.');
           }
-          const base = Math.max(Date.now(), conta.expira_em || 0);
-          conta.expira_em = base + dias * DIA_MS;
+          if (!Number.isFinite(dias) || dias < 1 || dias > 3650
+              || String(form.dias).trim() !== String(dias)) {
+            return responder(null,
+              'Dias inválidos: digite um número inteiro de 1 a 3650.');
+          }
+          const agora = Date.now();
+          if (acao === 'aumentar') {
+            // Vencida reativa a partir de hoje; ativa soma no prazo.
+            const base = Math.max(agora, conta.expira_em || 0);
+            conta.expira_em = base + dias * DIA_MS;
+          } else {
+            // Diminuir: o vencimento volta N dias; se passar de hoje a
+            // conta fica vencida (status deriva de expira_em), sem
+            // apagar conta, backup nem historico.
+            conta.expira_em = (conta.expira_em || agora) - dias * DIA_MS;
+          }
+          // Aparelhos vinculados acompanham o novo prazo (igual nos
+          // dois sentidos, para a diminuicao valer tambem neles).
           for (const id of Object.keys(db.licencas)) {
             const lic = db.licencas[id];
             if (lic.conta_email === conta.email) {
-              lic.expira_em = Math.max(lic.expira_em || 0, conta.expira_em);
+              lic.expira_em = acao === 'aumentar'
+                ? Math.max(lic.expira_em || 0, conta.expira_em)
+                : conta.expira_em;
             }
           }
           salvar();
-          console.log('Painel: +' + dias + ' dia(s) para ' + email);
-          return responder('🎁 Pronto: +' + dias + ' dia(s) para ' + email
-            + '. Novo vencimento: ' + formatarData(conta.expira_em) + '.');
+          // Ajuste manual nao e pagamento: nada entra no historico.
+          console.log('Painel: ' + (acao === 'aumentar' ? '+' : '-')
+            + dias + ' dia(s) para ' + email);
+          const restantes = diasRestantesDe(conta.expira_em, agora);
+          return responder((acao === 'aumentar' ? '➕ Pronto: +' : '➖ Pronto: -')
+            + dias + ' dia(s) para ' + email + '. '
+            + (conta.expira_em > agora
+              ? 'Novo vencimento: ' + formatarData(conta.expira_em)
+                + ' (' + restantes + ' dia(s) restantes).'
+              : 'A conta ficou VENCIDA (venceu em '
+                + formatarData(conta.expira_em) + '); os dados dela '
+                + 'continuam guardados.'));
         }
 
         if (url.pathname === '/admin/conta/bloquear') {
