@@ -197,6 +197,100 @@ const DIA_MS = 24 * 60 * 60 * 1000;
 const DB_FILE = path.join(__dirname, 'licencas.json');
 const DATABASE_URL = (process.env.DATABASE_URL || '').trim();
 
+// ---------- anti-travamento (502 de 2026-12-18) ----------
+// Naquele dia o processo travou duas vezes sem cair: o servico aparecia
+// "Live" no Render, mas respondia 502 e nem log novo saia; Restart nao
+// resolveu, so o deploy manual. Este bloco faz o processo se recuperar
+// sozinho: erro fatal ou travamento = encerrar com codigo 1, e o Render
+// sobe um processo novo em segundos, em vez de ficar pendurado no 502.
+// Limites ajustaveis por variavel de ambiente (o Daniel nao precisa
+// mexer; os padroes ja sao seguros pro plano gratis de 512 MB).
+const VIGIA_MEMORIA_MB = parseInt(process.env.VIGIA_MEMORIA_MB || '420', 10);
+const VIGIA_LOOP_MS = parseInt(process.env.VIGIA_LOOP_MS || '60000', 10);
+let encerrando = false;
+function reiniciarProcesso(motivo) {
+  if (encerrando) return;
+  encerrando = true;
+  console.error('[' + new Date().toISOString() + '] REINICIANDO o processo: '
+    + motivo + ' (o Render sobe um novo sozinho).');
+  // Da um instante pro log sair antes de encerrar.
+  setTimeout(() => process.exit(1), 250);
+}
+process.on('uncaughtException', (e) => {
+  console.error('Erro fatal nao tratado:', (e && e.stack) || e);
+  reiniciarProcesso('excecao nao capturada');
+});
+process.on('unhandledRejection', (e) => {
+  console.error('Promessa rejeitada sem tratamento:', (e && e.stack) || e);
+  reiniciarProcesso('promessa rejeitada sem tratamento');
+});
+// Vigia do loop de eventos num processinho separado (shell, quase sem
+// memoria): o servidor "bate o coracao" num arquivo a cada 5s; se o
+// batimento parar por mais de VIGIA_LOOP_MS (loop travado de verdade,
+// nem setInterval roda), o vigia encerra o processo e o Render sobe um
+// novo. Exige 2 leituras seguidas de batimento parado, pra nao matar o
+// processo logo apos a instancia gratis acordar do sono (aí o batimento
+// volta em segundos). Se o vigia nao conseguir iniciar, o servidor segue
+// sem ele (os outros mecanismos continuam valendo).
+try {
+  const { spawn } = require('child_process');
+  const os = require('os');
+  const arquivoBatimento = path.join(os.tmpdir(), 'd2-vigia-' + process.pid);
+  fs.writeFileSync(arquivoBatimento, 'ok');
+  const limiteSeg = Math.max(15, Math.round(VIGIA_LOOP_MS / 1000));
+  const scriptVigia = 'arq="$1"; pai="$2"; limite="$3"; seguidas=0;'
+    + 'while kill -0 "$pai" 2>/dev/null; do'
+    + '  m=$(stat -c %Y "$arq" 2>/dev/null) || exit 0;'
+    + '  parado=$(( $(date +%s) - m ));'
+    + '  if [ "$parado" -gt "$limite" ]; then seguidas=$((seguidas + 1));'
+    + '    if [ "$seguidas" -ge 2 ]; then'
+    + '      echo "[$(date -u +%Y-%m-%dT%H:%M:%SZ)] REINICIANDO o processo:'
+    + ' loop de eventos travado ha ${parado}s (o Render sobe um novo'
+    + ' sozinho)." >&2;'
+    + '      kill -9 "$pai" 2>/dev/null; exit 0; fi;'
+    + '  else seguidas=0; fi;'
+    + '  sleep 5; done';
+  const vigia = spawn('/bin/sh',
+    ['-c', scriptVigia, 'd2-vigia', arquivoBatimento,
+      String(process.pid), String(limiteSeg)],
+    { stdio: 'inherit' });
+  vigia.unref();
+  vigia.on('error', (e) => console.error(
+    'Vigia do loop falhou (segue sem ele):', e.message));
+  setInterval(() => {
+    try {
+      const agora = new Date();
+      fs.utimesSync(arquivoBatimento, agora, agora);
+    } catch (e) { /* sem batimento, o vigia decide */ }
+  }, 5000).unref();
+} catch (e) {
+  console.error('Vigia do loop nao iniciou (segue sem ele):', e.message);
+}
+// Vigia de memoria + log leve a cada 10 minutos (memoria e tempo no ar),
+// pra diagnostico futuro sem poluir os logs.
+let memoriaAltaSeguida = 0;
+let ciclosVigia = 0;
+setInterval(() => {
+  const uso = process.memoryUsage();
+  const rssMb = Math.round(uso.rss / 1048576);
+  ciclosVigia++;
+  if (ciclosVigia % 20 === 0) { // 20 x 30s = 10 min
+    console.log('[' + new Date().toISOString() + '] no ar ha '
+      + Math.round(process.uptime() / 60) + ' min | memoria RSS ' + rssMb
+      + ' MB | heap ' + Math.round(uso.heapUsed / 1048576) + ' MB');
+  }
+  if (rssMb > VIGIA_MEMORIA_MB) {
+    memoriaAltaSeguida++;
+    console.error('Memoria alta: RSS ' + rssMb + ' MB (limite '
+      + VIGIA_MEMORIA_MB + ' MB), leitura ' + memoriaAltaSeguida + ' de 2.');
+    if (memoriaAltaSeguida >= 2) {
+      reiniciarProcesso('memoria acima do limite seguro (' + rssMb + ' MB)');
+    }
+  } else {
+    memoriaAltaSeguida = 0;
+  }
+}, 30000).unref();
+
 // ---------- persistencia ----------
 // O estado inteiro fica no objeto `db`. Com DATABASE_URL (PostgreSQL do
 // Neon), ele e guardado numa tabela chave-valor JSONB (linha 'principal')
@@ -283,7 +377,16 @@ if (DATABASE_URL) {
       connectionString: conexao.connectionString,
       ssl: conexao.usarSsl ? { rejectUnauthorized: false } : false,
       max: 3,
-      connectionTimeoutMillis: 15000,
+      connectionTimeoutMillis: 10000,
+      // Sem timeout de query, uma conexao morta com o Neon (que dorme no
+      // plano gratis) pendurava a subida do servidor e as gravacoes pra
+      // sempre: processo vivo, mas sem responder (502). Agora a query
+      // desiste em 15s, o erro e logado e o arquivo local segura.
+      query_timeout: 15000,
+      statement_timeout: 15000,
+      idleTimeoutMillis: 30000,
+      keepAlive: true,
+      keepAliveInitialDelayMillis: 10000,
     });
     poolBanco.on('error', (e) => console.error('Banco (pool):',
       descreverErroBanco(e)));
@@ -2019,17 +2122,21 @@ function sendJson(res, code, obj) {
 function readBody(req) {
   return new Promise((resolve) => {
     let chunks = '';
+    // Prazo maximo pro corpo chegar inteiro: conexao que para no meio
+    // nao fica pendurada ocupando o servidor.
+    const prazo = setTimeout(() => { req.destroy(); resolve({}); }, 60000);
+    const fim = (valor) => { clearTimeout(prazo); resolve(valor); };
     req.on('data', (c) => { chunks += c; if (chunks.length > 8e6) req.destroy(); });
     req.on('end', () => {
-      try { resolve(chunks ? JSON.parse(chunks) : {}); } catch (e) { resolve({}); }
+      try { fim(chunks ? JSON.parse(chunks) : {}); } catch (e) { fim({}); }
     });
-    req.on('error', () => resolve({}));
+    req.on('error', () => fim({}));
   });
 }
 
 const server = http.createServer(async (req, res) => {
-  const url = new URL(req.url, 'http://localhost');
   try {
+    const url = new URL(req.url, 'http://localhost');
     if (req.method === 'GET' && url.pathname === '/') {
       res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
       res.end('<h1>D2STREAMING Clientes - servidor online</h1><p>Assinatura: R$ ' +
@@ -2949,13 +3056,27 @@ const server = http.createServer(async (req, res) => {
     return sendJson(res, 404, { erro: 'rota nao encontrada' });
   } catch (e) {
     console.error(e);
+    if (res.headersSent) { try { res.end(); } catch (_) {} return; }
     return sendJson(res, 500, { erro: e.message });
   }
 });
+// Timeouts do servidor HTTP: conexao pendurada nao acumula pra sempre.
+server.headersTimeout = 30000;
+server.requestTimeout = 120000;
+server.keepAliveTimeout = 5000;
+server.timeout = 120000;
+server.maxConnections = 200;
+server.on('error', (e) => {
+  console.error('Erro no servidor HTTP:', e.message);
+  reiniciarProcesso('erro no servidor HTTP');
+});
+server.on('clientError', (e, socket) => {
+  try { socket.destroy(); } catch (_) {}
+});
 
-carregarDoBanco().then(() => {
+function iniciarServidor() {
 server.listen(PORT, () => {
-  console.log('Servidor D2STREAMING Clientes na porta ' + PORT +
+  console.log('[' + new Date().toISOString() + '] Servidor D2STREAMING Clientes na porta ' + PORT +
     (MODO_TESTE ? ' (MODO TESTE - Pix ficticio)' : ' (producao, Mercado Pago)') +
     (EMAIL_CONFIGURADO ? ' | codigo por e-mail: Brevo configurado'
       : ' | codigo por e-mail: NAO configurado (BREVO_API_KEY/EMAIL_REMETENTE)')
@@ -2963,4 +3084,16 @@ server.listen(PORT, () => {
       : ' | painel /admin: NAO configurado (ADMIN_SENHA)')
     + ' | banco de dados: ' + bancoEstado);
 });
+}
+// Se o carregamento do banco falhar de um jeito inesperado, sobe mesmo
+// assim com o arquivo local em vez de ficar sem abrir a porta (502).
+carregarDoBanco().then(iniciarServidor, (e) => {
+  console.error('Erro carregando o banco; subindo com o arquivo local:', e);
+  iniciarServidor();
+});
+// Encerramento limpo quando o Render troca o processo (deploy/restart).
+process.on('SIGTERM', () => {
+  console.log('[' + new Date().toISOString() + '] SIGTERM recebido; encerrando limpo.');
+  try { server.close(() => process.exit(0)); } catch (_) { process.exit(0); }
+  setTimeout(() => process.exit(0), 5000).unref();
 });
