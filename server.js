@@ -2436,9 +2436,22 @@ const server = http.createServer(async (req, res) => {
           erro: 'Backup muito grande para enviar.', codigo: 'backup_grande',
         });
       }
-      let lista;
-      try { lista = JSON.parse(dados); } catch (e) { lista = null; }
-      if (!Array.isArray(lista)) {
+      // Dois formatos aceitos: o antigo (so a lista de clientes) e o
+      // novo desde a v4.8 do app (objeto {clientes, servicos}, com os
+      // Meus Servicos junto). O baixar devolve os dados como vieram;
+      // o app entende os dois formatos.
+      let parsed;
+      try { parsed = JSON.parse(dados); } catch (e) { parsed = null; }
+      let lista = null;
+      if (Array.isArray(parsed)) {
+        lista = parsed;
+      } else if (parsed && typeof parsed === 'object'
+          && Array.isArray(parsed.clientes)
+          && (parsed.servicos === undefined
+            || Array.isArray(parsed.servicos))) {
+        lista = parsed.clientes;
+      }
+      if (!lista) {
         return sendJson(res, 400, {
           erro: 'Backup inválido: não é uma lista de clientes.',
           codigo: 'backup_invalido',
