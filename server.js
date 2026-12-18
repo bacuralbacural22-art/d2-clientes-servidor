@@ -1457,30 +1457,77 @@ function formatarReais(valor) {
   return 'R$ ' + valor.toFixed(2).replace('.', ',');
 }
 
-// Dados do painel: assinatura (e-mail, situacao, prazos) e a CONTAGEM
-// de clientes/servicos do backup na nuvem de cada comprador. Nunca
-// senha, token, chave nem o conteudo do backup (nome/senha dos
-// clientes do comprador nao aparecem no painel nem em log).
-function contagemBackup(conta) {
+// Dados do painel: assinatura (e-mail, situacao, prazos), a CONTAGEM
+// de clientes/servicos e os TIPOS de servico (nome do tipo + quantos
+// clientes nele) do backup na nuvem de cada comprador. Nunca senha,
+// token, chave nem dados dos clientes do comprador (nome, usuario,
+// senha, celular, custo, venda e lucro nao aparecem no painel nem em
+// log). O app ja envia o backup quando o comprador adiciona/edita
+// cliente e no sincronizar, entao o painel reflete na proxima abertura.
+function nomeTipoServico(valor) {
+  const nome = String(valor == null ? '' : valor)
+    .replace(/\s+/g, ' ').trim().slice(0, 40);
+  return nome || 'sem tipo';
+}
+function resumoBackup(conta) {
   const b = conta && conta.backup;
   if (!b || !b.dados) return null;
   let parsed = null;
   try { parsed = JSON.parse(b.dados); } catch (e) { parsed = null; }
+  let clientes = null;
+  let servicos = null;
   if (Array.isArray(parsed)) {
-    return { clientes: parsed.length, servicos: null,
-      atualizado_em: b.atualizado_em || null };
+    clientes = parsed;
+  } else if (parsed && typeof parsed === 'object'
+      && Array.isArray(parsed.clientes)) {
+    clientes = parsed.clientes;
+    servicos = Array.isArray(parsed.servicos) ? parsed.servicos : null;
   }
-  if (parsed && typeof parsed === 'object' && Array.isArray(parsed.clientes)) {
-    return { clientes: parsed.clientes.length,
-      servicos: Array.isArray(parsed.servicos) ? parsed.servicos.length : null,
-      atualizado_em: b.atualizado_em || null };
+  if (!clientes) {
+    // Backup ilegivel: usa a contagem guardada no envio, se houver.
+    if (Number.isFinite(b.clientes)) {
+      return { clientes: b.clientes, servicos: null, tipos: [],
+        cadastrados_sem_cliente: [],
+        atualizado_em: b.atualizado_em || null };
+    }
+    return null;
   }
-  // Backup ilegivel: usa a contagem guardada no envio, se houver.
-  if (Number.isFinite(b.clientes)) {
-    return { clientes: b.clientes, servicos: null,
-      atualizado_em: b.atualizado_em || null };
+  // Contagem por tipo (campo "servico" de cada cliente do app 5.x),
+  // agrupando maiusculas/minusculas e ignorando clientes na lixeira.
+  const porTipo = new Map();
+  for (const cliente of clientes) {
+    if (!cliente || typeof cliente !== 'object' || cliente.deletado) continue;
+    const nome = nomeTipoServico(cliente.servico);
+    const chave = nome.toLocaleLowerCase('pt-BR');
+    const atual = porTipo.get(chave) || { nome, clientes: 0 };
+    atual.clientes++;
+    porTipo.set(chave, atual);
   }
-  return null;
+  const tipos = Array.from(porTipo.values())
+    .sort((a, b2) => b2.clientes - a.clientes
+      || a.nome.localeCompare(b2.nome, 'pt-BR'));
+  // Servicos cadastrados em "Meus servicos" (campo "nome") que ainda
+  // nao tem nenhum cliente: so o nome do tipo, sem custo/venda.
+  const cadastradosSemCliente = [];
+  if (servicos) {
+    const vistos = new Set();
+    for (const servico of servicos) {
+      if (!servico || typeof servico !== 'object') continue;
+      const nome = nomeTipoServico(servico.nome);
+      const chave = nome.toLocaleLowerCase('pt-BR');
+      if (nome === 'sem tipo' || porTipo.has(chave) || vistos.has(chave)) continue;
+      vistos.add(chave);
+      cadastradosSemCliente.push(nome);
+    }
+    cadastradosSemCliente.sort((a, b2) => a.localeCompare(b2, 'pt-BR'));
+  }
+  return {
+    clientes: clientes.length,
+    servicos: servicos ? servicos.length : null,
+    tipos,
+    cadastrados_sem_cliente: cadastradosSemCliente,
+    atualizado_em: b.atualizado_em || null,
+  };
 }
 function formatarDataHora(ms) {
   if (!ms) return '-';
@@ -1524,7 +1571,7 @@ function dadosAdmin() {
     const expira = conta.expira_em || 0;
     const situacao = conta.bloqueada ? 'bloqueado'
       : (expira > agora ? (conta.pagou ? 'ativo' : 'teste') : 'vencido');
-    const backup = contagemBackup(conta);
+    const backup = resumoBackup(conta);
     return {
       email: conta.email || email,
       situacao,
@@ -1533,9 +1580,12 @@ function dadosAdmin() {
       horas_restantes: horasRestantesDe(expira, agora),
       expira_em: expira || null,
       criado_em: conta.criado_em || null,
-      // So contagens do backup na nuvem (null = sem backup ainda).
+      // Contagens e tipos de servico do backup na nuvem (null = sem
+      // backup ainda). So nome do tipo + contagem, nada dos clientes.
       clientes_backup: backup ? backup.clientes : null,
       servicos_backup: backup ? backup.servicos : null,
+      tipos_servicos: backup ? backup.tipos : [],
+      servicos_sem_cliente: backup ? backup.cadastrados_sem_cliente : [],
       backup_em: backup ? backup.atualizado_em : null,
       // Localizacao aproximada pela internet (cidade/UF/pais + visto
       // em); null enquanto a conta nao abrir o aplicativo de novo.
@@ -1595,6 +1645,22 @@ function dadosAdmin() {
     .map((nome) => ({ nome, contas: porCidade[nome] }))
     .sort((a, b) => b.contas - a.contas || a.nome.localeCompare(b.nome))
     .slice(0, 8);
+  // Tipos de servicos somando os clientes de todos os compradores
+  // (so nome do tipo + contagem), top 12.
+  const porTipoGeral = new Map();
+  for (const c of contas) {
+    for (const tipo of c.tipos_servicos || []) {
+      const chave = tipo.nome.toLocaleLowerCase('pt-BR');
+      const atual = porTipoGeral.get(chave)
+        || { nome: tipo.nome, clientes: 0 };
+      atual.clientes += tipo.clientes;
+      porTipoGeral.set(chave, atual);
+    }
+  }
+  const tiposServicosGeral = Array.from(porTipoGeral.values())
+    .sort((a, b) => b.clientes - a.clientes
+      || a.nome.localeCompare(b.nome, 'pt-BR'))
+    .slice(0, 12);
   const avisoCfg = db.aviso_compradores || {};
   return {
     totais,
@@ -1622,6 +1688,7 @@ function dadosAdmin() {
     notificacoes_dono_ativo: notificacoesDonoAtivas(),
     grafico: graficoCrescimento(),
     cidades_compradores: cidadesCompradores,
+    tipos_servicos_geral: tiposServicosGeral,
     gerado_em: agora,
   };
 }
@@ -1912,12 +1979,34 @@ function paginaPainelAdmin(url, aviso) {
     if (c.clientes_backup === null) {
       return '<span class="pequeno">sem backup na nuvem ainda</span>';
     }
+    const tipos = c.tipos_servicos || [];
+    const tiposVisiveis = tipos.slice(0, 12);
+    const linhaTipos = tipos.length
+      ? '<div>🛠️ Serviços: ' + tiposVisiveis.map((tipo) =>
+          '<b>' + escaparHtml(tipo.nome) + '</b> (' + tipo.clientes
+          + (tipo.clientes === 1 ? ' cliente' : ' clientes') + ')')
+          .join(' • ')
+        + (tipos.length > tiposVisiveis.length
+          ? ' • +' + (tipos.length - tiposVisiveis.length) + ' tipo(s)'
+          : '')
+        + '</div>'
+      : '';
+    const semCliente = c.servicos_sem_cliente || [];
+    const linhaSemCliente = semCliente.length
+      ? '<div class="pequeno">cadastrados sem cliente: '
+        + semCliente.slice(0, 12).map(escaparHtml).join(', ')
+        + (semCliente.length > 12
+          ? ' +' + (semCliente.length - 12) + ' outro(s)' : '')
+        + '</div>'
+      : '';
     return '👥 <b>' + c.clientes_backup + '</b> cliente(s)'
       + (c.servicos_backup !== null
         ? ' • 🛠️ ' + c.servicos_backup + ' serviço(s)' : '')
+      + linhaTipos + linhaSemCliente
       + (c.backup_em
         ? '<div class="pequeno">backup de ' + formatarDataHora(c.backup_em)
-          + '</div>'
+          + ' — atualiza quando o comprador adiciona cliente no '
+          + 'aplicativo dele</div>'
         : '');
   };
   const celulaLocalizacao = (c) => {
@@ -2061,6 +2150,19 @@ function paginaPainelAdmin(url, aviso) {
         + 'aparece quando cada comprador abrir o aplicativo de novo.</p>')
     + '<p class="sub" style="margin:8px 0 0">Localização aproximada '
     + 'pela internet, sem GPS — pode mostrar uma cidade vizinha.</p></div>'
+    + '<div class="plano"><h2>🛠️ Tipos de serviços dos compradores</h2>'
+    + (dados.tipos_servicos_geral.length
+      ? '<p class="sub" style="margin:0">'
+        + dados.tipos_servicos_geral.map((tipo) =>
+          '🛠️ <b>' + escaparHtml(tipo.nome) + '</b> — ' + tipo.clientes
+          + (tipo.clientes === 1 ? ' cliente' : ' clientes')).join('<br>')
+        + '</p>'
+      : '<p class="sub" style="margin:0">Ainda sem tipos de serviços: '
+        + 'eles aparecem quando cada comprador adicionar clientes no '
+        + 'aplicativo dele.</p>')
+    + '<p class="sub" style="margin:8px 0 0">Só o nome do tipo e a '
+    + 'quantidade de clientes, somando todas as contas. Atualiza '
+    + 'quando o comprador adiciona cliente no aplicativo dele.</p></div>'
     + '<div class="aviso">💡 A receita é uma <b>estimativa</b> pelos prazos '
     + '(assinantes ativos × preço), não é o extrato do Mercado Pago.</div>'
     + '<div class="plano"><h2>📈 Crescimento — contas novas por semana</h2>'
@@ -2075,9 +2177,12 @@ function paginaPainelAdmin(url, aviso) {
   const secContas =
     '<h2 style="font-size:20px;margin:0 0 8px">👥 Contas</h2>'
     + '<p class="sub" style="margin:0 0 10px">👥 A coluna de clientes '
-    + 'mostra quantos clientes cada comprador tem, pela cópia que o '
-    + 'aplicativo dele guarda na nuvem (só a quantidade, sem ver os dados '
-    + 'deles). Pra mexer nos dias: digite a quantidade de dias '
+    + 'mostra quantos clientes cada comprador tem e os tipos de '
+    + 'serviços que ele adicionou, pela cópia que o aplicativo dele '
+    + 'guarda na nuvem (só quantidade e nome do tipo, sem ver os dados '
+    + 'dos clientes dele). Atualiza quando o comprador adiciona '
+    + 'cliente no aplicativo dele. Pra mexer nos dias: digite a '
+    + 'quantidade de dias '
     + 'restantes no campo da conta e toque em 💾 Salvar — o número '
     + 'digitado vira o total (0 vence na hora, sem apagar nada). '
     + '🚫 Bloquear corta o acesso e impede o pagamento até desbloquear; '
