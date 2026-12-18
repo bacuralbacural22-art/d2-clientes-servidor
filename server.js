@@ -100,8 +100,10 @@
 // o app reenvia sozinho na proxima alteracao/abertura.
 //
 // FUNCOES DO PAINEL DO DONO (v3.7): no /admin o dono pode aumentar ou
-// diminuir os dias de uma conta (+7/+30 rapidos ou quantidade digitada
-// com botoes Aumentar/Diminuir, 1 a 3650; diminuir alem de hoje deixa a
+// diminuir os dias de uma conta (+7/+30 rapidos ou modo escolhido
+// Aumentar/Diminuir/Definir total + quantidade digitada + botao Salvar;
+// Aumentar/Diminuir 1 a 3650, Definir total 0 a 3650 — total exato de
+// dias restantes, 0 vence na hora; diminuir alem de hoje deixa a
 // conta vencida, sem apagar nada; ajuste manual nao e pagamento e nao
 // entra no historico/receita), ver QUANTOS clientes cada comprador tem
 // (contagem tirada do backup na nuvem da conta, nos dois formatos:
@@ -1384,6 +1386,13 @@ const ADMIN_CSS = '<style>'
   + 'button.perigo{background:#8a2447}'
   + 'button.menos{background:#6b4a1f}'
   + '.acoes input[type=number]{width:64px;padding:6px;font-size:14px}'
+  + '.acoes form.form-salvar-dias{flex-wrap:wrap}'
+  + '.modos{display:inline-flex;flex-wrap:wrap;gap:4px}'
+  + '.modos label{display:inline-flex;align-items:center;gap:4px;'
+  + 'background:#241a21;border:1px solid #4a2b3d;border-radius:8px;'
+  + 'padding:6px 8px;font-size:13px;cursor:pointer}'
+  + '.modos input[type=radio]{width:16px;height:16px;margin:0}'
+  + 'button.salvar-dias{font-size:15px;font-weight:bold;padding:8px 16px}'
   + 'textarea{width:100%;box-sizing:border-box;font-size:16px;padding:10px;'
   + 'border-radius:10px;border:1px solid #4a2b3d;background:#241a21;color:#fff;'
   + 'font-family:Arial,sans-serif}'
@@ -1492,14 +1501,21 @@ function paginaPainelAdmin(url, aviso) {
       + '<button class="mini sec" type="submit">' + texto + '</button></form>';
     return '<div class="acoes">'
       + botaoDias(7, '➕7') + botaoDias(30, '➕30')
-      + '<form method="POST" action="/admin/conta/dias" class="form-dias"'
-      + dadosConfirmar + '>' + emailOculto
-      + '<input type="number" name="dias" min="1" max="3650" value="30" '
+      + '<form method="POST" action="/admin/conta/dias" '
+      + 'class="form-dias form-salvar-dias"' + dadosConfirmar + '>'
+      + emailOculto
+      + '<span class="modos" role="radiogroup" '
+      + 'aria-label="O que fazer com os dias">'
+      + '<label><input type="radio" name="acao" value="aumentar" checked>'
+      + '➕ Aumentar</label>'
+      + '<label><input type="radio" name="acao" value="diminuir">'
+      + '➖ Diminuir</label>'
+      + '<label><input type="radio" name="acao" value="definir">'
+      + '🎯 Definir total</label></span>'
+      + '<input type="number" name="dias" min="0" max="3650" value="30" '
       + 'required aria-label="Quantidade de dias">'
-      + '<button class="mini" type="submit" name="acao" value="aumentar">'
-      + '➕ Aumentar</button>'
-      + '<button class="mini menos" type="submit" name="acao" '
-      + 'value="diminuir">➖ Diminuir</button></form>'
+      + '<button class="salvar-dias" type="submit">💾 Salvar</button>'
+      + '</form>'
       + (c.bloqueada
         ? '<form method="POST" action="/admin/conta/bloquear" '
           + 'onsubmit="return confirm(\'Desbloquear esta conta? '
@@ -1656,8 +1672,11 @@ function paginaPainelAdmin(url, aviso) {
     + '<p class="sub" style="margin:0 0 10px">👥 A coluna de clientes '
     + 'mostra quantos clientes cada comprador tem, pela cópia que o '
     + 'aplicativo dele guarda na nuvem (só a quantidade, sem ver os dados '
-    + 'deles). ➕ Aumentar / ➖ Diminuir mexe nos dias da conta na hora — '
-    + 'diminuir além de hoje deixa a conta vencida, sem apagar nada. '
+    + 'deles). Pra mexer nos dias: escolha ➕ Aumentar, ➖ Diminuir ou '
+    + '🎯 Definir total (deixa exatamente aquela quantidade de dias '
+    + 'restantes; 0 vence na hora), digite a quantidade e toque em '
+    + '💾 Salvar. Diminuir além de hoje deixa a conta vencida, sem '
+    + 'apagar nada. '
     + '🚫 Bloquear corta o acesso e impede o pagamento até desbloquear; '
     + 'desbloquear volta com o prazo que tinha.</p>'
     + '<form class="busca" method="GET" action="/admin">'
@@ -1817,24 +1836,28 @@ function paginaPainelAdmin(url, aviso) {
     + 'window.scrollTo(0,0);}'
     + 'links.forEach(function(a){a.addEventListener("click",function(ev){'
     + 'ev.preventDefault();mostrar(a.getAttribute("data-secao"));});});'
-    // Confirmar aumentar/diminuir dias mostrando como fica.
+    // Confirmar salvar dias (aumentar/diminuir/definir) como fica.
     + 'document.querySelectorAll("form.form-dias").forEach(function(f){'
     + 'f.addEventListener("submit",function(ev){'
+    + 'var marcado=f.querySelector("input[name=acao]:checked");'
     + 'var botao=ev.submitter;'
-    + 'var acao=botao&&botao.value?botao.value:"aumentar";'
+    + 'var acao=marcado?marcado.value:'
+    + '(botao&&botao.value?botao.value:"aumentar");'
     + 'var campo=f.querySelector("input[name=dias]");'
     + 'var dias=parseInt(campo&&campo.value,10);'
-    + 'if(!dias||dias<1){return;}'
+    + 'if(isNaN(dias)||dias<0||(acao!=="definir"&&dias<1)){return;}'
     + 'var atual=parseInt(f.getAttribute("data-atual"),10)||0;'
     + 'var expira=parseInt(f.getAttribute("data-expira"),10)||0;'
     + 'var agora=Date.now(),DIA=86400000;'
-    + 'var nova=acao==="diminuir"'
+    + 'var nova=acao==="definir"?agora+dias*DIA:acao==="diminuir"'
     + '?(expira||agora)-dias*DIA:Math.max(agora,expira)+dias*DIA;'
     + 'var data=new Date(nova).toLocaleDateString("pt-BR");'
     + 'var resto=nova>agora?Math.max(0,'
     + 'Math.floor((nova-10800000)/DIA)-Math.floor((agora-10800000)/DIA)):0;'
-    + 'var msg=(acao==="diminuir"?"Diminuir ":"Aumentar ")+dias'
-    + '+" dia(s) da conta "+f.getAttribute("data-email")+"?\n"'
+    + 'var msg=(acao==="definir"'
+    + '?"Definir o total de dias restantes para "+dias'
+    + ':acao==="diminuir"?"Diminuir "+dias+" dia(s)":"Aumentar "+dias'
+    + '+" dia(s)")+" da conta "+f.getAttribute("data-email")+"?\n"'
     + '+"Hoje restam "+atual+" dia(s). Vai ficar: "'
     + '+(nova>agora?resto+" dia(s), vencendo em "+data'
     + ':"VENCIDA (sem acesso ate pagar ou voce aumentar)");'
@@ -2041,23 +2064,30 @@ const server = http.createServer(async (req, res) => {
           const conta = db.contas[email];
           const dias = parseInt(form.dias, 10);
           // acao ausente = aumentar (formularios antigos); qualquer
-          // outro valor que nao seja aumentar/diminuir e recusado.
+          // outro valor fora dos tres modos e recusado.
           const acao = form.acao === undefined || form.acao === ''
             ? 'aumentar' : form.acao;
           if (!conta) return responder(null, 'Conta não encontrada: ' + email);
-          if (acao !== 'aumentar' && acao !== 'diminuir') {
-            return responder(null, 'Ação inválida: use Aumentar ou Diminuir.');
-          }
-          if (!Number.isFinite(dias) || dias < 1 || dias > 3650
-              || String(form.dias).trim() !== String(dias)) {
+          if (acao !== 'aumentar' && acao !== 'diminuir'
+              && acao !== 'definir') {
             return responder(null,
-              'Dias inválidos: digite um número inteiro de 1 a 3650.');
+              'Ação inválida: escolha Aumentar, Diminuir ou Definir total.');
+          }
+          const minimo = acao === 'definir' ? 0 : 1;
+          if (!Number.isFinite(dias) || dias < minimo || dias > 3650
+              || String(form.dias).trim() !== String(dias)) {
+            return responder(null, 'Dias inválidos: digite um número '
+              + 'inteiro de ' + minimo + ' a 3650.');
           }
           const agora = Date.now();
           if (acao === 'aumentar') {
             // Vencida reativa a partir de hoje; ativa soma no prazo.
             const base = Math.max(agora, conta.expira_em || 0);
             conta.expira_em = base + dias * DIA_MS;
+          } else if (acao === 'definir') {
+            // Total exato de dias restantes a partir de agora;
+            // 0 vence na hora, >0 reativa conta vencida. Nada apagado.
+            conta.expira_em = agora + dias * DIA_MS;
           } else {
             // Diminuir: o vencimento volta N dias; se passar de hoje a
             // conta fica vencida (status deriva de expira_em), sem
@@ -2076,11 +2106,14 @@ const server = http.createServer(async (req, res) => {
           }
           salvar();
           // Ajuste manual nao e pagamento: nada entra no historico.
-          console.log('Painel: ' + (acao === 'aumentar' ? '+' : '-')
-            + dias + ' dia(s) para ' + email);
+          console.log('Painel: dias ' + acao + ' ' + dias
+            + ' para ' + email);
           const restantes = diasRestantesDe(conta.expira_em, agora);
-          return responder((acao === 'aumentar' ? '➕ Pronto: +' : '➖ Pronto: -')
-            + dias + ' dia(s) para ' + email + '. '
+          return responder((acao === 'definir'
+            ? '🎯 Pronto: total definido em ' + dias
+              + ' dia(s) restantes para ' + email + '. '
+            : (acao === 'aumentar' ? '➕ Pronto: +' : '➖ Pronto: -')
+              + dias + ' dia(s) para ' + email + '. ')
             + (conta.expira_em > agora
               ? 'Novo vencimento: ' + formatarData(conta.expira_em)
                 + ' (' + restantes + ' dia(s) restantes).'
