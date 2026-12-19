@@ -1587,7 +1587,7 @@ function dadosAdmin() {
       tipos_servicos: backup ? backup.tipos : [],
       servicos_sem_cliente: backup ? backup.cadastrados_sem_cliente : [],
       backup_em: backup ? backup.atualizado_em : null,
-      // WhatsApp automatico (v5.8 teste): so conectado sim/nao,
+      // WhatsApp automatico (v5.9 teste): so conectado sim/nao,
       // nunca sessao, numero nem conversa no painel.
       whatsapp_conectado: !!conta.whatsapp_conectado,
       // Localizacao aproximada pela internet (cidade/UF/pais + visto
@@ -2492,7 +2492,7 @@ function readForm(req) {
   });
 }
 
-// ---------- WhatsApp automatico via QR (v5.8 TESTE) ----------
+// ---------- WhatsApp automatico via QR/codigo (v5.9 TESTE) ----------
 // Lembrete de vencimento automatico: o comprador conecta o WhatsApp
 // dele escaneando um QR (igual WhatsApp Web) e o servidor manda a
 // mensagem do lembrete de cada cliente no dia/horario configurados
@@ -2668,10 +2668,50 @@ async function waSalvarConfig(contaId) {
     console.error('WhatsApp: erro salvando config:', descreverErroBanco(e));
   }
 }
-async function waTemSessao(contaId) {
+// Sessao guardada so conta como conectada se o pareamento terminou
+// (creds.me + account/registered). Credencial parcial de uma
+// tentativa que falhou (QR escaneado e recusado, codigo vencido)
+// NAO e sessao: reutilizar esse material aposentado fazia o
+// WhatsApp recusar a tentativa seguinte ("nao foi possivel
+// conectar") mesmo com internet boa. Parcial e limpa antes de
+// cada tentativa nova, preservando a config do lembrete.
+function waCredsPareadas(creds) {
+  return !!(creds && creds.me && creds.me.id
+    && (creds.registered || creds.account));
+}
+async function waInfoSessao(contaId) {
   try {
     const reg = await waCarregarRegistro(contaId);
-    return !!reg.sessao;
+    if (!reg.sessao) return { pareada: false, parcial: false, numero: '' };
+    const lib = carregarBaileys();
+    const texto = waDescriptografar(reg.sessao);
+    let guardado = null;
+    if (texto) {
+      try {
+        guardado = JSON.parse(texto,
+          lib && lib.BufferJSON ? lib.BufferJSON.reviver : undefined);
+      } catch (e) { guardado = null; }
+    }
+    const creds = guardado && guardado.creds;
+    if (waCredsPareadas(creds)) {
+      return { pareada: true, parcial: false,
+        numero: waNumeroDoJid(creds.me.phoneNumber || creds.me.id) };
+    }
+    return { pareada: false, parcial: true, numero: '' };
+  } catch (e) { return { pareada: false, parcial: false, numero: '' }; }
+}
+async function waTemSessao(contaId) {
+  return (await waInfoSessao(contaId)).pareada;
+}
+async function waLimparSessaoParcial(contaId) {
+  const info = await waInfoSessao(contaId);
+  if (!info.parcial) return false;
+  try {
+    const reg = await waCarregarRegistro(contaId);
+    await waSalvarRegistro(contaId, null, reg.config || null);
+    console.log('WhatsApp: sessao parcial de tentativa anterior '
+      + 'limpa (conta ' + contaId + ').');
+    return true;
   } catch (e) { return false; }
 }
 function waMarcarConectadoPainel(conta, conectado) {
@@ -2697,10 +2737,7 @@ async function waAuthState(contaId, lib) {
   const creds = (guardado && guardado.creds) || lib.initAuthCreds();
   const chaves = (guardado && guardado.chaves) || {};
   let timerSalvar = null;
-  const persistir = () => {
-    if (timerSalvar) return;
-    timerSalvar = setTimeout(async () => {
-      timerSalvar = null;
+  const gravar = async () => {
       try {
         const texto = JSON.stringify({ creds, chaves },
           lib.BufferJSON.replacer);
@@ -2714,6 +2751,21 @@ async function waAuthState(contaId, lib) {
         console.error('WhatsApp: erro salvando sessao:',
           descreverErroBanco(e));
       }
+  };
+  const persistir = (imediato) => {
+    // Nao grava credencial parcial: se o pareamento nao terminou,
+    // nada vai pro banco (tentativa nova comeca limpa). Ao parear,
+    // grava na hora, sem esperar o debounce.
+    if (!waCredsPareadas(creds)) return;
+    if (imediato) {
+      if (timerSalvar) { clearTimeout(timerSalvar); timerSalvar = null; }
+      gravar().catch(() => {});
+      return;
+    }
+    if (timerSalvar) return;
+    timerSalvar = setTimeout(() => {
+      timerSalvar = null;
+      gravar().catch(() => {});
     }, 1500);
     if (timerSalvar.unref) timerSalvar.unref();
   };
@@ -2748,7 +2800,8 @@ async function waAuthState(contaId, lib) {
       },
     },
   };
-  return { state, saveCreds: async () => persistir(),
+  return { state, saveCreds: async () => persistir(waCredsPareadas(creds)),
+    persistir,
     tinhaSessao: !!guardado };
 }
 
@@ -2757,34 +2810,56 @@ function waNumeroDoJid(jid) {
     .replace(/\D/g, '');
   return (digitos.length >= 10 && digitos.length <= 15) ? digitos : '';
 }
+function waDiagnostico(contaId) {
+  const cx = waConexoes.get(contaId);
+  return {
+    biblioteca: 'baileys 7.2.4',
+    versao_web: (cx && cx.versaoWeb) || '',
+    ultimo_codigo: (cx && cx.ultimoCodigo) || 0,
+    ultimo_erro: (cx && cx.ultimoErro) || '',
+    qr_gerado_em: (cx && cx.qrEm) || 0,
+    tentativas: (cx && cx.tentativas) || 0,
+    sessao_parcial_limpa: !!(cx && cx.parcialLimpa),
+  };
+}
 function waEstadoPublico(contaId, temSessao) {
   const cx = waConexoes.get(contaId);
+  const diag = waDiagnostico(contaId);
   if (WHATSAPP_MOCK) {
     return { estado: temSessao ? 'conectado' : 'desconectado',
-      qr: null, numero: temSessao ? '5500000000000' : '', mock: true };
-  }
-  if (cx && cx.estado === 'aguardando_qr' && cx.qr) {
-    return { estado: 'aguardando_qr', qr: cx.qr, numero: '' };
+      qr: null, numero: temSessao ? '5500000000000' : '', mock: true,
+      diagnostico: diag };
   }
   if (cx && cx.estado === 'conectado') {
-    return { estado: 'conectado', qr: null, numero: cx.numero || '' };
+    return { estado: 'conectado', qr: null,
+      numero: cx.numero || '', diagnostico: diag };
   }
   if (temSessao) {
-    // Sessao guardada valida: conecta sob demanda na hora de enviar.
+    // Sessao pareada guardada: conecta sob demanda na hora de enviar.
     return { estado: 'conectado', qr: null,
-      numero: (cx && cx.numero) || '' };
+      numero: (cx && cx.numero) || '', diagnostico: diag };
+  }
+  if (cx && cx.estado === 'aguardando_codigo' && cx.codigoPareamento) {
+    return { estado: 'aguardando_codigo', qr: null, numero: '',
+      codigo_pareamento: cx.codigoPareamento, diagnostico: diag };
+  }
+  if (cx && cx.estado === 'aguardando_qr' && cx.qr) {
+    return { estado: 'aguardando_qr', qr: cx.qr, numero: '',
+      diagnostico: diag };
   }
   if (cx && cx.estado === 'conectando') {
-    return { estado: 'conectando', qr: null, numero: '' };
+    return { estado: 'conectando', qr: null, numero: '',
+      diagnostico: diag };
   }
   return { estado: 'desconectado', qr: null, numero: '',
-    erro: (cx && cx.ultimoErro) || '' };
+    erro: (cx && cx.ultimoErro) || '', diagnostico: diag };
 }
 
 // Abre (ou reaproveita) a conexao da conta. Resolve quando conectar,
 // quando o QR aparecer ou quando falhar/timeout — quem chama decide
 // o que fazer com cada estado. Nunca lanca excecao pra fora.
-async function waAbrirConexao(conta, esperarMs) {
+async function waAbrirConexao(conta, esperarMs, opcoes) {
+  const forcarNovo = !!(opcoes && opcoes.novo);
   const contaId = conta.id;
   if (WHATSAPP_MOCK) {
     return { estado: 'conectado', numero: '5500000000000', mock: true };
@@ -2792,21 +2867,52 @@ async function waAbrirConexao(conta, esperarMs) {
   const lib = carregarBaileys();
   if (!lib) return { estado: 'indisponivel', erro: 'biblioteca ausente' };
   let cx = waConexoes.get(contaId);
+  const infoSessao = await waInfoSessao(contaId);
+  if (forcarNovo && !infoSessao.pareada
+      && !(cx && cx.estado === 'conectado')) {
+    // Tentativa nova do zero: fecha socket velho e apaga qualquer
+    // credencial parcial da tentativa que falhou.
+    if (cx && cx.sock) {
+      try { cx.sock.end(undefined); } catch (e) { /* ja fechado */ }
+    }
+    const limpa = await waLimparSessaoParcial(contaId);
+    cx = { sock: null, estado: 'conectando', qr: null, numero: '',
+      ultimoErro: '', ultimoCodigo: 0, aguardando: [],
+      tentativas: ((cx && cx.tentativas) || 0) + 1,
+      parcialLimpa: limpa || !!(cx && cx.parcialLimpa) };
+    waConexoes.set(contaId, cx);
+  } else if (!infoSessao.pareada && !(cx && cx.sock)) {
+    await waLimparSessaoParcial(contaId);
+  }
+  cx = waConexoes.get(contaId);
   if (cx && cx.sock && (cx.estado === 'conectado'
-      || cx.estado === 'aguardando_qr' || cx.estado === 'conectando')) {
+      || cx.estado === 'aguardando_qr' || cx.estado === 'aguardando_codigo'
+      || cx.estado === 'conectando')) {
     if (cx.estado !== 'conectando' || !esperarMs) {
       return waEstadoPublico(contaId, await waTemSessao(contaId));
     }
   } else {
-    cx = { sock: null, estado: 'conectando', qr: null, numero: '',
-      ultimoErro: '', aguardando: [] };
-    waConexoes.set(contaId, cx);
+    if (!cx || cx.sock) {
+      cx = { sock: null, estado: 'conectando', qr: null, numero: '',
+        ultimoErro: '', ultimoCodigo: 0, aguardando: [],
+        tentativas: ((cx && cx.tentativas) || 0) + 1 };
+      waConexoes.set(contaId, cx);
+    } else {
+      cx.estado = 'conectando';
+    }
     try {
-      const { state, saveCreds } = await waAuthState(contaId, lib);
+      const { state, saveCreds, persistir: persistirAuth } =
+        await waAuthState(contaId, lib);
+      cx.credsRef = state.creds;
       let versao;
       try {
-        const info = await lib.fetchLatestBaileysVersion();
-        if (info && info.version) versao = info.version;
+        const buscar = lib.fetchLatestWaWebVersion
+          || lib.fetchLatestBaileysVersion;
+        const info = buscar ? await buscar() : null;
+        if (info && info.version) {
+          versao = info.version;
+          cx.versaoWeb = info.version.join('.');
+        }
       } catch (e) { /* sem rede pra versao: usa a da biblioteca */ }
       const sock = lib.default({
         auth: state,
@@ -2826,16 +2932,34 @@ async function waAbrirConexao(conta, esperarMs) {
       });
       sock.ev.on('connection.update', (atualizacao) => {
         try {
-          const { connection, lastDisconnect, qr } = atualizacao || {};
-          if (qr) {
+          const { connection, lastDisconnect, qr, isNewLogin } =
+            atualizacao || {};
+          if (isNewLogin) {
+            // Pareamento aceito: o WhatsApp pede pra reconectar
+            // (515) pra concluir. Marca pareado e grava na hora.
+            cx.pareado = true;
+            cx.qr = null;
+            cx.codigoPareamento = '';
+            cx.estado = 'conectando';
+            cx.ultimoErro = '';
+            if (persistirAuth) persistirAuth(true);
+            waResolverAguardando(cx);
+          }
+          if (qr && !cx.pareado && cx.estado !== 'aguardando_codigo') {
             cx.qr = qr;
+            cx.qrEm = Date.now();
             cx.estado = 'aguardando_qr';
             waResolverAguardando(cx);
           }
           if (connection === 'open') {
             cx.estado = 'conectado';
+            cx.pareado = true;
             cx.qr = null;
+            cx.codigoPareamento = '';
             cx.ultimoErro = '';
+            cx.ultimoCodigo = 0;
+            cx.reconexoes = 0;
+            if (persistirAuth) persistirAuth(true);
             const eu = sock.user || {};
             cx.numero = waNumeroDoJid(eu.phoneNumber || eu.id);
             cx.jidProprio = eu.id || '';
@@ -2849,22 +2973,50 @@ async function waAbrirConexao(conta, esperarMs) {
             const deslogado = lib.DisconnectReason
               && codigo === lib.DisconnectReason.loggedOut;
             const estavaConectado = cx.estado === 'conectado';
+            const pareado = cx.pareado || waCredsPareadas(cx.credsRef);
             cx.sock = null;
             cx.qr = null;
+            cx.codigoPareamento = '';
+            cx.ultimoCodigo = codigo || 0;
+            console.log('WhatsApp: conexao fechou (conta ' + contaId
+              + ', codigo ' + codigo + ', pareado ' + pareado + ').');
             if (deslogado) {
               // WhatsApp deslogou a sessao: apaga tudo e pede QR novo.
               cx.estado = 'desconectado';
+              cx.pareado = false;
               cx.numero = '';
               cx.ultimoErro = 'A sessão foi desconectada no WhatsApp. '
-                + 'Conecte de novo pelo QR code.';
+                + 'Conecte de novo pelo QR code ou pelo código.';
               waMarcarConectadoPainel(conta, false);
-              waApagarRegistro(contaId).catch(() => {});
-            } else {
-              cx.estado = estavaConectado ? 'conectado' : 'desconectado';
-              if (!estavaConectado) {
-                cx.ultimoErro = 'Não consegui conectar no WhatsApp '
-                  + 'agora. Tente de novo em instantes.';
+              waSalvarRegistro(contaId, null,
+                waConfigs.get(contaId) || null).catch(() => {});
+            } else if (pareado) {
+              // Pareado mas socket caiu (ex.: 515 logo apos parear):
+              // sessao continua valida; reconecta sozinho algumas
+              // vezes pra concluir, sem pedir QR de novo.
+              cx.estado = estavaConectado ? 'conectado' : 'conectando';
+              cx.reconexoes = (cx.reconexoes || 0) + 1;
+              if (!estavaConectado && cx.reconexoes <= 3) {
+                const t = setTimeout(() => {
+                  if (waConexoes.get(contaId) === cx && !cx.sock) {
+                    cx.estado = 'desconectado';
+                    waAbrirConexao(conta, 20000).catch(() => {});
+                  }
+                }, 2000);
+                if (t.unref) t.unref();
+              } else if (!estavaConectado) {
+                cx.estado = 'conectado'; // sessao guardada, sob demanda
               }
+            } else {
+              // Fechou antes de parear: limpa o parcial pra proxima
+              // tentativa nao reutilizar material aposentado.
+              cx.estado = 'desconectado';
+              cx.ultimoErro = 'Não consegui conectar no WhatsApp '
+                + 'agora (código ' + (codigo || '?') + '). Tente o '
+                + 'código de pareamento ou gere um QR novo.';
+              waLimparSessaoParcial(contaId).then((limpa) => {
+                if (limpa) cx.parcialLimpa = true;
+              }).catch(() => {});
             }
             waResolverAguardando(cx);
           }
@@ -3138,8 +3290,10 @@ async function waTratarRota(req, res, url) {
       ok: true,
       estado: estado.estado,
       qr: estado.qr || null,
+      codigo_pareamento: estado.codigo_pareamento || null,
       numero: estado.numero || '',
       erro: estado.erro || '',
+      diagnostico: estado.diagnostico || null,
       ativo: !!config.ativo,
       limite_dia: WHATSAPP_LIMITE_DIA,
     }, extra || {}));
@@ -3163,7 +3317,92 @@ async function waTratarRota(req, res, url) {
           codigo: 'whatsapp_indisponivel',
         });
       }
-      await waAbrirConexao(conta, 25000);
+      await waAbrirConexao(conta, 25000, { novo: body.novo === true });
+      return responderEstado();
+    }
+    if (url.pathname === '/whatsapp/pareamento') {
+      // Alternativa sem QR: codigo de 8 caracteres digitado no
+      // proprio celular (Aparelhos conectados > Conectar com
+      // numero de telefone). Resolve QR no mesmo aparelho e
+      // contorna QR recusado.
+      if (WHATSAPP_MOCK) {
+        config.mock_conectado = true;
+        await waSalvarConfig(conta.id);
+        waMarcarConectadoPainel(conta, true);
+        return responderEstado({ codigo_pareamento: 'TESTE123' });
+      }
+      if (!carregarBaileys()) {
+        return sendJson(res, 503, {
+          erro: 'O servidor ainda não foi atualizado para o lembrete '
+            + 'automático (falta a biblioteca do WhatsApp). Suba o '
+            + 'server.js e o package.json novos e tente de novo.',
+          codigo: 'whatsapp_indisponivel',
+        });
+      }
+      const numero = waNormalizarNumero(body.numero);
+      if (!numero) {
+        return sendJson(res, 400, {
+          erro: 'Digite seu número de WhatsApp com DDD, '
+            + 'ex.: 98 98452-1715.',
+          codigo: 'numero_invalido',
+        });
+      }
+      const info = await waInfoSessao(conta.id);
+      if (info.pareada) return responderEstado();
+      let cx = waConexoes.get(conta.id);
+      const agora = Date.now();
+      if (cx && cx.estado === 'aguardando_codigo'
+          && cx.codigoPareamento && cx.codigoEm
+          && agora - cx.codigoEm < 90000) {
+        return responderEstado();
+      }
+      if (cx && cx.ultimoPedidoCodigo
+          && agora - cx.ultimoPedidoCodigo < 60000) {
+        return sendJson(res, 429, {
+          erro: 'Espere um minuto antes de pedir outro código, '
+            + 'pra o WhatsApp não bloquear as tentativas.',
+          codigo: 'pareamento_rapido_demais',
+        });
+      }
+      // Socket limpo pra pedir o codigo (sem parcial da tentativa
+      // anterior, inclusive do QR que falhou).
+      await waAbrirConexao(conta, 25000, { novo: true });
+      cx = waConexoes.get(conta.id);
+      if (!cx || !cx.sock) {
+        return sendJson(res, 502, {
+          erro: 'Não consegui abrir a conexão com o WhatsApp agora'
+            + (cx && cx.ultimoCodigo
+              ? ' (código ' + cx.ultimoCodigo + ')' : '')
+            + '. Tente de novo em instantes.',
+          codigo: 'whatsapp_falha_conexao',
+          diagnostico: waDiagnostico(conta.id),
+        });
+      }
+      cx.ultimoPedidoCodigo = agora;
+      try {
+        const codigo = await cx.sock.requestPairingCode(numero);
+        cx.codigoPareamento = String(codigo || '');
+        cx.codigoEm = Date.now();
+        cx.estado = 'aguardando_codigo';
+        cx.qr = null;
+        cx.ultimoErro = '';
+        console.log('WhatsApp: codigo de pareamento gerado (conta '
+          + conta.id + ').');
+      } catch (e) {
+        const cod = e && e.output ? e.output.statusCode : 0;
+        cx.ultimoCodigo = cod || cx.ultimoCodigo || 0;
+        cx.ultimoErro = 'O WhatsApp recusou o código de pareamento'
+          + (cod ? ' (código ' + cod + ')' : '')
+          + '. Confira o número e tente de novo em instantes.';
+        console.error('WhatsApp: requestPairingCode falhou (conta '
+          + conta.id + ', codigo ' + cod + '):',
+          String((e && e.message) || e).slice(0, 160));
+        return sendJson(res, 502, {
+          erro: cx.ultimoErro,
+          codigo: 'whatsapp_falha_pareamento',
+          diagnostico: waDiagnostico(conta.id),
+        });
+      }
       return responderEstado();
     }
     if (url.pathname === '/whatsapp/desconectar') {
@@ -4198,7 +4437,7 @@ const server = http.createServer(async (req, res) => {
       return sendJson(res, 200, { ok: true });
     }
 
-// ----- WhatsApp automatico via QR (v5.8 TESTE) -----
+// ----- WhatsApp automatico via QR (v5.9 TESTE) -----
     if (req.method === 'POST' && url.pathname.startsWith('/whatsapp/')) {
       return waTratarRota(req, res, url);
     }
