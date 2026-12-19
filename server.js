@@ -2542,6 +2542,8 @@ const waConfigs = new Map();
 const waMockEnviados = []; // so no modo WHATSAPP_MOCK (teste local)
 let waMockFalhasRestantes = parseInt(
   process.env.WHATSAPP_MOCK_FALHAS || '0', 10) || 0;
+let waMockSemConfirmacaoRestantes = parseInt(
+  process.env.WHATSAPP_MOCK_SEM_CONFIRMACAO || '0', 10) || 0;
 // Diagnostico do agendador por conta (memoria; sem segredos/conteudo):
 // ultima verificacao, devidos, enviados hoje e ultimo erro. E o que
 // faltava pra saber por que um lembrete nao saiu.
@@ -3119,8 +3121,9 @@ async function waResolverDestino(sock, numeroDigitos, proprio) {
 }
 // Envia e espera a confirmacao do servidor do WhatsApp
 // (messages.update com status >= 2 = SERVER_ACK). Status 0 = erro.
-// Se a confirmacao nao voltar em 15s, devolve ack 'sem_confirmacao'
-// (a mensagem pode ter saido; nao repetir pra nao duplicar).
+// Se a confirmacao nao voltar em 15s, devolve ack 'sem_confirmacao'.
+// NAO e entrega: quem chama registra como falha e tenta de novo
+// (v512: antes contava como enviado e o lembrete nunca chegava).
 async function waEnviarConfirmado(sock, jid, texto) {
   let msgId = '';
   let resolverAck;
@@ -3160,24 +3163,32 @@ async function waEnviarConfirmado(sock, jid, texto) {
     }
   }
 }
-async function waEnviarTexto(conta, numeroDigitos, texto) {
+async function waEnviarTexto(conta, numeroDigitos, texto, opcoes) {
   if (WHATSAPP_MOCK) {
     if (waMockFalhasRestantes > 0) {
       waMockFalhasRestantes--;
       throw new Error('mock_falha_envio');
     }
+    if (waMockSemConfirmacaoRestantes > 0) {
+      waMockSemConfirmacaoRestantes--;
+      return { ack: 'sem_confirmacao', destino_tipo: 'telefone' };
+    }
     waMockEnviados.push({ conta: conta.id, numero: numeroDigitos,
       texto, em: Date.now() });
     console.log('WhatsApp MOCK envio para ' + numeroDigitos + ': ' + texto);
-    return { ack: 'confirmado' };
+    return { ack: 'confirmado', destino_tipo: 'telefone' };
   }
   const sock = await waGarantirConectado(conta, 60000);
   if (!sock) throw new Error('whatsapp_desconectado');
-  const destino = await waResolverDestino(sock, numeroDigitos, false);
+  // Na repeticao (tentativa > 1) forca o JID de telefone: se o LID
+  // nao confirmou da primeira vez, nao adianta repetir no mesmo destino.
+  const destino = (opcoes && opcoes.forcarTelefone)
+    ? { jid: numeroDigitos + '@s.whatsapp.net', tipo: 'telefone' }
+    : await waResolverDestino(sock, numeroDigitos, false);
   const resultado = await waEnviarConfirmado(sock, destino.jid, texto);
   console.log('WhatsApp: envio para cliente (' + destino.tipo
     + ', ack ' + resultado.ack + ').');
-  return resultado;
+  return { ack: resultado.ack, destino_tipo: destino.tipo };
 }
 
 // ----- relogio America/Fortaleza (UTC-3, sem horario de verao) -----
@@ -3278,8 +3289,12 @@ function waClientesDevidos(conta, config, agoraMs) {
     const chave = String(cliente.id || numero) + '|' + vencimento
       + '|' + hojeTexto;
     const reg = config.enviados[chave];
-    if (reg && reg.ok) continue; // ja enviado hoje
-    if (reg && !reg.ok) {
+    // v512: registro antigo ok:true com ack 'sem_confirmacao' NAO foi
+    // entregue (contava como enviado e travava o dia). Volta pra fila
+    // como falha, respeitando tentativas/intervalo abaixo.
+    const fantasma = !!(reg && reg.ok && reg.ack === 'sem_confirmacao');
+    if (reg && reg.ok && !fantasma) continue; // ja enviado hoje
+    if (reg && (!reg.ok || fantasma)) {
       // Falha NAO trava o dia (era o bug: 1a tentativa falhava e o
       // cliente nunca mais recebia). Tenta de novo apos o intervalo,
       // no maximo WA_MAX_TENTATIVAS vezes no dia.
@@ -3342,11 +3357,25 @@ async function waRodarAgendador() {
         const texto = waMontarMensagem(devido.cliente, config, Date.now());
         try {
           const resultado = await waEnviarTexto(
-            conta, devido.numero, texto);
+            conta, devido.numero, texto,
+            { forcarTelefone: devido.tentativa > 1 });
+          diag.ultimo_ack = (resultado && resultado.ack) || '';
+          diag.ultimo_destino_tipo =
+            (resultado && resultado.destino_tipo) || '';
+          diag.ultimo_envio = Date.now();
+          if (!resultado || resultado.ack !== 'confirmado') {
+            // sem_confirmacao NAO e entrega: registra falha pra
+            // repetir em 5 min (ate 3x/dia), nao trava o dia.
+            const e = new Error('sem_confirmacao ('
+              + (diag.ultimo_destino_tipo || '?') + ')');
+            e.ack = diag.ultimo_ack;
+            e.destino_tipo = diag.ultimo_destino_tipo;
+            throw e;
+          }
           config.enviados[devido.chave] = { ts: Date.now(), ok: true,
             tentativas: devido.tentativa,
-            ack: (resultado && resultado.ack) || '' };
-          diag.ultimo_envio = Date.now();
+            ack: resultado.ack,
+            destino_tipo: diag.ultimo_destino_tipo };
           diag.ultimo_erro = '';
           diag.enviados_hoje = enviadosHoje + 1;
           diag.motivo = 'enviado';
@@ -3359,7 +3388,13 @@ async function waRodarAgendador() {
           // WA_RETRY_MS, ate WA_MAX_TENTATIVAS no dia (nao trava).
           const detalhe = String((e && e.message) || e).slice(0, 160);
           config.enviados[devido.chave] = { ts: Date.now(), ok: false,
-            tentativas: devido.tentativa, erro: detalhe };
+            tentativas: devido.tentativa, erro: detalhe,
+            ack: (e && e.ack) || '',
+            destino_tipo: (e && e.destino_tipo) || '' };
+          diag.ultimo_ack = (e && e.ack) || diag.ultimo_ack || '';
+          diag.ultimo_destino_tipo =
+            (e && e.destino_tipo) || diag.ultimo_destino_tipo || '';
+          diag.ultimo_envio = Date.now();
           diag.ultimo_erro = detalhe;
           diag.motivo = 'falha_envio';
           console.error('WhatsApp: falha enviando lembrete (conta '
@@ -3578,7 +3613,19 @@ async function waTratarRota(req, res, url) {
       };
       try {
         if (WHATSAPP_MOCK) {
-          await waEnviarTexto(conta, '5500000000000', textoTeste);
+          const rMock = await waEnviarTexto(
+            conta, '5500000000000', textoTeste);
+          if (!rMock || rMock.ack !== 'confirmado') {
+            registrarTeste(false, 'sem_confirmacao', 'sem_confirmacao');
+            return sendJson(res, 502, {
+              erro: 'O teste foi enviado mas o WhatsApp não confirmou '
+                + 'a entrega (sem_confirmacao). Confira a conversa '
+                + 'consigo mesmo; se não chegou, tente de novo.',
+              codigo: 'whatsapp_sem_confirmacao',
+              teste_ack: 'sem_confirmacao',
+              diagnostico: waDiagnostico(conta.id),
+            });
+          }
           registrarTeste(true, 'mock', 'confirmado');
           return responderEstado({ teste_enviado: true,
             numero: '5500000000000', teste_ack: 'confirmado' });
@@ -3611,6 +3658,20 @@ async function waTratarRota(req, res, url) {
         // entrega/confirmacao da mensagem recem-enviada.
         await waDormir(5000);
         waFecharSocket(conta.id);
+        if (!resultado || resultado.ack !== 'confirmado') {
+          registrarTeste(false,
+            'sem_confirmacao (' + destino.tipo + ')', 'sem_confirmacao');
+          console.log('WhatsApp: teste sem confirmacao (conta '
+            + conta.id + ', destino ' + destino.tipo + ').');
+          return sendJson(res, 502, {
+            erro: 'O teste foi enviado mas o WhatsApp não confirmou '
+              + 'a entrega. Confira a conversa consigo mesmo; '
+              + 'se não chegou, tente de novo em instantes.',
+            codigo: 'whatsapp_sem_confirmacao',
+            teste_ack: 'sem_confirmacao',
+            diagnostico: waDiagnostico(conta.id),
+          });
+        }
         registrarTeste(true, 'enviado (' + destino.tipo + ')',
           resultado.ack);
         console.log('WhatsApp: teste enviado (conta ' + conta.id
