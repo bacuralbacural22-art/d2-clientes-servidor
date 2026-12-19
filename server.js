@@ -2540,6 +2540,15 @@ const waConexoes = new Map();
 // contaId -> {ativo, chave_pix, modelo, enviados:{}, contagem_dia:{}}
 const waConfigs = new Map();
 const waMockEnviados = []; // so no modo WHATSAPP_MOCK (teste local)
+let waMockFalhasRestantes = parseInt(
+  process.env.WHATSAPP_MOCK_FALHAS || '0', 10) || 0;
+// Diagnostico do agendador por conta (memoria; sem segredos/conteudo):
+// ultima verificacao, devidos, enviados hoje e ultimo erro. E o que
+// faltava pra saber por que um lembrete nao saiu.
+const waDiagAgendador = new Map();
+const WA_RETRY_MS = parseInt(process.env.WHATSAPP_RETRY_MS || '', 10) > 0
+  ? parseInt(process.env.WHATSAPP_RETRY_MS, 10) : 5 * 60 * 1000;
+const WA_MAX_TENTATIVAS = 3;
 let waTabelaPronta = false;
 
 function waChaveCripto() {
@@ -2821,6 +2830,7 @@ function waDiagnostico(contaId) {
     tentativas: (cx && cx.tentativas) || 0,
     sessao_parcial_limpa: !!(cx && cx.parcialLimpa),
     ultimo_teste: (cx && cx.ultimoTeste) || null,
+    agendador: waDiagAgendador.get(contaId) || null,
   };
 }
 function waEstadoPublico(contaId, temSessao) {
@@ -3152,10 +3162,14 @@ async function waEnviarConfirmado(sock, jid, texto) {
 }
 async function waEnviarTexto(conta, numeroDigitos, texto) {
   if (WHATSAPP_MOCK) {
+    if (waMockFalhasRestantes > 0) {
+      waMockFalhasRestantes--;
+      throw new Error('mock_falha_envio');
+    }
     waMockEnviados.push({ conta: conta.id, numero: numeroDigitos,
       texto, em: Date.now() });
     console.log('WhatsApp MOCK envio para ' + numeroDigitos + ': ' + texto);
-    return true;
+    return { ack: 'confirmado' };
   }
   const sock = await waGarantirConectado(conta, 60000);
   if (!sock) throw new Error('whatsapp_desconectado');
@@ -3163,7 +3177,7 @@ async function waEnviarTexto(conta, numeroDigitos, texto) {
   const resultado = await waEnviarConfirmado(sock, destino.jid, texto);
   console.log('WhatsApp: envio para cliente (' + destino.tipo
     + ', ack ' + resultado.ack + ').');
-  return true;
+  return resultado;
 }
 
 // ----- relogio America/Fortaleza (UTC-3, sem horario de verao) -----
@@ -3263,8 +3277,17 @@ function waClientesDevidos(conta, config, agoraMs) {
     if (!numero) continue;
     const chave = String(cliente.id || numero) + '|' + vencimento
       + '|' + hojeTexto;
-    if (config.enviados[chave]) continue; // uma vez por cliente/dia
-    devidos.push({ cliente, numero, chave });
+    const reg = config.enviados[chave];
+    if (reg && reg.ok) continue; // ja enviado hoje
+    if (reg && !reg.ok) {
+      // Falha NAO trava o dia (era o bug: 1a tentativa falhava e o
+      // cliente nunca mais recebia). Tenta de novo apos o intervalo,
+      // no maximo WA_MAX_TENTATIVAS vezes no dia.
+      if ((reg.tentativas || 1) >= WA_MAX_TENTATIVAS) continue;
+      if (agoraMs - (reg.ts || 0) < WA_RETRY_MS) continue;
+    }
+    devidos.push({ cliente, numero, chave,
+      tentativa: reg ? (reg.tentativas || 1) + 1 : 1 });
   }
   return devidos;
 }
@@ -3283,15 +3306,26 @@ async function waRodarAgendador() {
       const conta = db.contas[email];
       if (!conta || conta.bloqueada) continue;
       const config = await waObterConfig(conta.id);
-      if (!config.ativo) continue;
+      const diag = waDiagAgendador.get(conta.id) || {};
+      diag.ultima_verificacao = Date.now();
+      diag.ativo = !!config.ativo;
+      diag.clientes_backup = waClientesDoBackup(conta).length;
+      diag.backup_em = (conta.backup && conta.backup.atualizado_em) || 0;
+      waDiagAgendador.set(conta.id, diag);
+      if (!config.ativo) { diag.motivo = 'desligado'; continue; }
       const temSessao = WHATSAPP_MOCK
         ? !!config.mock_conectado : await waTemSessao(conta.id);
-      if (!temSessao) continue;
+      if (!temSessao) { diag.motivo = 'sem_sessao'; continue; }
       const agoraMs = Date.now();
       const hojeTexto = waDataFortaleza(agoraMs);
       let enviadosHoje = config.contagem_dia[hojeTexto] || 0;
-      if (enviadosHoje >= WHATSAPP_LIMITE_DIA) continue;
+      diag.enviados_hoje = enviadosHoje;
+      if (enviadosHoje >= WHATSAPP_LIMITE_DIA) {
+        diag.motivo = 'limite_dia'; continue;
+      }
       const devidos = waClientesDevidos(conta, config, agoraMs);
+      diag.devidos = devidos.length;
+      diag.motivo = devidos.length ? 'enviando' : 'nenhum_devido';
       if (!devidos.length) continue;
       let primeiro = true;
       for (const devido of devidos) {
@@ -3307,19 +3341,30 @@ async function waRodarAgendador() {
         primeiro = false;
         const texto = waMontarMensagem(devido.cliente, config, Date.now());
         try {
-          await waEnviarTexto(conta, devido.numero, texto);
-          config.enviados[devido.chave] = { ts: Date.now(), ok: true };
+          const resultado = await waEnviarTexto(
+            conta, devido.numero, texto);
+          config.enviados[devido.chave] = { ts: Date.now(), ok: true,
+            tentativas: devido.tentativa,
+            ack: (resultado && resultado.ack) || '' };
+          diag.ultimo_envio = Date.now();
+          diag.ultimo_erro = '';
+          diag.enviados_hoje = enviadosHoje + 1;
+          diag.motivo = 'enviado';
           enviadosHoje++;
           config.contagem_dia[hojeTexto] = enviadosHoje;
           console.log('WhatsApp: lembrete enviado (conta '
             + conta.email + ', total hoje ' + enviadosHoje + ').');
         } catch (e) {
-          // Registra a tentativa pra nao repetir a cada minuto; se a
-          // sessao caiu, para o lote desta conta.
-          config.enviados[devido.chave] = { ts: Date.now(), ok: false };
+          // Registra a falha com contador: nova tentativa apos
+          // WA_RETRY_MS, ate WA_MAX_TENTATIVAS no dia (nao trava).
+          const detalhe = String((e && e.message) || e).slice(0, 160);
+          config.enviados[devido.chave] = { ts: Date.now(), ok: false,
+            tentativas: devido.tentativa, erro: detalhe };
+          diag.ultimo_erro = detalhe;
+          diag.motivo = 'falha_envio';
           console.error('WhatsApp: falha enviando lembrete (conta '
-            + conta.email + '):',
-            String((e && e.message) || e).slice(0, 160));
+            + conta.email + ', tentativa ' + devido.tentativa + '):',
+            detalhe);
           await waSalvarConfig(conta.id);
           break;
         }
@@ -3502,6 +3547,11 @@ async function waTratarRota(req, res, url) {
         config.modelo = body.modelo.trim().slice(0, 1000);
       }
       await waSalvarConfig(conta.id);
+      if (config.ativo) {
+        const tCfg = setTimeout(
+          () => { waRodarAgendador().catch(() => {}); }, 2000);
+        if (tCfg.unref) tCfg.unref();
+      }
       return responderEstado();
     }
     if (url.pathname === '/whatsapp/teste') {
@@ -4420,6 +4470,11 @@ const server = http.createServer(async (req, res) => {
         clientes: lista.length,
       };
       salvar();
+      // Lista nova na nuvem: verifica lembretes ja, sem esperar o
+      // proximo minuto do agendador (sincronizar -> enviar).
+      const tBackup = setTimeout(
+        () => { waRodarAgendador().catch(() => {}); }, 2000);
+      if (tBackup.unref) tBackup.unref();
       return sendJson(res, 200, {
         ok: true,
         backup: { atualizado_em: conta.backup.atualizado_em, clientes: lista.length },
