@@ -3177,6 +3177,16 @@ function waResolverAguardando(cx) {
   const lista = cx.aguardando.splice(0, cx.aguardando.length);
   for (const resolver of lista) { try { resolver(); } catch (e) {} }
 }
+// v516: log de memoria em volta da conexao manual, pra foto dos
+// Logs mostrar RSS antes/depois do socket (diagnostico do OOM).
+function waLogMemoria(rotulo) {
+  try {
+    const uso = process.memoryUsage();
+    console.log('WhatsApp memoria ' + rotulo + ': RSS '
+      + Math.round(uso.rss / 1048576) + ' MB | heap '
+      + Math.round(uso.heapUsed / 1048576) + ' MB.');
+  } catch (e) { /* log nao derruba */ }
+}
 function waFecharSocket(contaId) {
   const cx = waConexoes.get(contaId);
   if (cx && cx.sock) {
@@ -3190,6 +3200,11 @@ function waFecharSocket(contaId) {
     try { sock.end(undefined); } catch (e) { /* ja fechado */ }
     cx.credsRef = null;
     cx.qr = null;
+    // v516: se o Node foi iniciado com --expose-gc, recolhe ja;
+    // sem a flag, global.gc nao existe e nada acontece.
+    try { if (typeof global.gc === 'function') global.gc(); }
+    catch (e) { /* gc opcional */ }
+    waLogMemoria('apos fechar socket');
     if (cx.estado === 'conectado') {
       // Sessao continua guardada; so o socket dorme ate o proximo envio.
     } else if (cx.estado !== 'aguardando_qr') {
@@ -3201,6 +3216,7 @@ function waFecharSocket(contaId) {
 // sem QR novo). Devolve o socket ou null.
 async function waGarantirConectado(conta, timeoutMs, opcoes) {
   if (WHATSAPP_MOCK) return { mock: true };
+  waLogMemoria('antes de conectar');
   const limite = Date.now() + (timeoutMs || 60000);
   while (Date.now() < limite) {
     const cx = waConexoes.get(conta.id);
@@ -3428,12 +3444,28 @@ function waDormir(ms) {
 }
 let waAgendadorRodando = false;
 let waAgendadorPendente = false;
-async function waRodarAgendador() {
+let waAgendadorPendenteManual = false;
+// v516 PROTECAO DA PRODUCAO: o agendador automatico NAO abre mais
+// socket do WhatsApp sozinho. No Render gratis (512 MB) abrir o
+// Baileys estourava a memoria (RSS 510 MB no log) e o Render
+// reiniciava a instancia em ciclo, derrubando sync/painel/Pix dos
+// compradores. Automatico so volta com WA_AGENDADOR_AUTOMATICO=1
+// (servidor com mais memoria). Envio manual (teste/reenviar-hoje,
+// toque explicito do usuario) continua conectando uma vez.
+function waAgendadorAutomaticoLiberado() {
+  return process.env.WA_AGENDADOR_AUTOMATICO === '1';
+}
+async function waRodarAgendador(opcoes) {
+  const manual = !!(opcoes && opcoes.manual);
   // v514: pedido durante um lote em andamento (ex.: reenviar-hoje
   // tocado enquanto o lote anterior dorme 5s) nao se perde mais:
   // marca pendente e roda de novo ao terminar, em vez de esperar
   // o proximo minuto (ou parecer que o botao nao fez nada).
-  if (waAgendadorRodando) { waAgendadorPendente = true; return; }
+  if (waAgendadorRodando) {
+    waAgendadorPendente = true;
+    if (manual) waAgendadorPendenteManual = true;
+    return;
+  }
   waAgendadorRodando = true;
   try {
     for (const email of Object.keys(db.contas)) {
@@ -3461,6 +3493,12 @@ async function waRodarAgendador() {
       }
       const devidos = waClientesDevidos(conta, config, agoraMs);
       diag.devidos = devidos.length;
+      // v516: pausado = calcula diagnostico mas NAO conecta.
+      if (!manual && !waAgendadorAutomaticoLiberado()) {
+        diag.motivo = devidos.length
+          ? 'agendador_pausado_memoria' : 'nenhum_devido';
+        continue;
+      }
       diag.motivo = devidos.length ? 'enviando' : 'nenhum_devido';
       // v514: nada devido = nenhum socket aberto. O agendador roda
       // a cada minuto, mas so conecta no WhatsApp quando ha
@@ -3551,8 +3589,11 @@ async function waRodarAgendador() {
     waAgendadorRodando = false;
     if (waAgendadorPendente) {
       waAgendadorPendente = false;
+      const pendManual = waAgendadorPendenteManual;
+      waAgendadorPendenteManual = false;
       const tPend = setTimeout(
-        () => { waRodarAgendador().catch(() => {}); }, 500);
+        () => { waRodarAgendador({ manual: pendManual })
+          .catch(() => {}); }, 500);
       if (tPend.unref) tPend.unref();
     }
   }
@@ -3758,8 +3799,10 @@ async function waTratarRota(req, res, url) {
       waDiagAgendador.set(conta.id, diag);
       console.log('WhatsApp: reenvio de hoje solicitado (conta '
         + conta.id + ', registros limpos ' + limpos + ').');
+      // v516: toque explicito = manual, fura a pausa do automatico.
       const tReenvio = setTimeout(
-        () => { waRodarAgendador().catch(() => {}); }, 500);
+        () => { waRodarAgendador({ manual: true }).catch(() => {}); },
+        500);
       if (tReenvio.unref) tReenvio.unref();
       return await responderEstado({
         reenvio_solicitado: true,
