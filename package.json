@@ -4,7 +4,7 @@
   "description": "Servidor de licencas e assinatura Pix do D2STREAMING Clientes",
   "main": "server.js",
   "scripts": {
-    "start": "node server.js"
+    "start": "node --max-old-space-size=320 server.js"
   },
   "engines": {
     "node": ">=18"
