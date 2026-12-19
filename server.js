@@ -205,12 +205,15 @@ const DATABASE_URL = (process.env.DATABASE_URL || '').trim();
 // sobe um processo novo em segundos, em vez de ficar pendurado no 502.
 // Limites ajustaveis por variavel de ambiente (o Daniel nao precisa
 // mexer; os padroes ja sao seguros pro plano gratis de 512 MB).
-// v514: 420 MB/2 leituras era apertado demais com o socket do
-// WhatsApp (Baileys) aberto no plano gratis de 512 MB: o vigia
-// derrubava o processo em uso normal e o Render respondia 502
-// ate subir outro (flap de 2026-12-19). Agora so reinicia com
-// RSS acima de 480 MB em 4 leituras seguidas (2 min) — perto do
-// limite real, sustentado, nao um pico de sincronizacao/envio.
+// v515: memoria NAO reinicia mais o processo. Log do Render
+// 2026-12-19 13:05: RSS 510 MB (limite 480) e instancia
+// reiniciada 13:06 — no plano gratis de 512 MB quem mata e o
+// proprio Render (OOM), e reiniciar por vigia so alimenta o
+// ciclo cai/volta (502/200). A defesa real e nao chegar la:
+// teto de heap no package.json (--max-old-space-size=320,
+// forca o GC bem antes dos 512 MB) + dieta do socket Baileys
+// (sem sync de historico/app-state) + socket fechado fora de
+// envio. Acima de 480 MB o vigia so registra no log.
 const VIGIA_MEMORIA_MB = parseInt(process.env.VIGIA_MEMORIA_MB || '480', 10);
 const VIGIA_MEMORIA_LEITURAS = parseInt(
   process.env.VIGIA_MEMORIA_LEITURAS || '4', 10);
@@ -300,11 +303,10 @@ setInterval(() => {
   if (rssMb > VIGIA_MEMORIA_MB) {
     memoriaAltaSeguida++;
     console.error('Memoria alta: RSS ' + rssMb + ' MB (limite '
-      + VIGIA_MEMORIA_MB + ' MB), leitura ' + memoriaAltaSeguida
-      + ' de ' + VIGIA_MEMORIA_LEITURAS + '.');
-    if (memoriaAltaSeguida >= VIGIA_MEMORIA_LEITURAS) {
-      reiniciarProcesso('memoria acima do limite seguro (' + rssMb + ' MB)');
-    }
+      + VIGIA_MEMORIA_MB + ' MB), leitura seguida '
+      + memoriaAltaSeguida + ' (so registro, sem reiniciar).');
+    // v515: so log (ver acima). Sem reinicio por memoria: o
+    // teto de heap + dieta do socket e que seguram o RSS.
   } else {
     memoriaAltaSeguida = 0;
   }
@@ -2713,14 +2715,17 @@ async function waInfoSessao(contaId) {
   try {
     const reg = await waCarregarRegistro(contaId);
     if (!reg.sessao) return { pareada: false, parcial: false, numero: '' };
-    const lib = carregarBaileys();
+    // v515: NAO carrega o Baileys aqui. Esta funcao roda a cada
+    // minuto no agendador e a cada abertura da tela de status;
+    // o require da biblioteca e pesado e ficava residente mesmo
+    // sem nenhum envio. Pra saber se pareou bastam os campos de
+    // texto das creds (me.id/registered/account), sem reviver
+    // de Buffer. A biblioteca so carrega pra conectar/enviar.
     const texto = waDescriptografar(reg.sessao);
     let guardado = null;
     if (texto) {
-      try {
-        guardado = JSON.parse(texto,
-          lib && lib.BufferJSON ? lib.BufferJSON.reviver : undefined);
-      } catch (e) { guardado = null; }
+      try { guardado = JSON.parse(texto); }
+      catch (e) { guardado = null; }
     }
     const creds = guardado && guardado.creds;
     if (waCredsPareadas(creds)) {
@@ -3024,6 +3029,9 @@ async function waAbrirConexaoInterna(conta, esperarMs, opcoes) {
           cx.versaoWeb = info.version.join('.');
         }
       } catch (e) { /* sem rede pra versao: usa a da biblioteca */ }
+      // v515 dieta de memoria do socket (plano gratis 512 MB;
+      // log 2026-12-19: RSS 510 MB e OOM). Nada de historico,
+      // app-state nem preview: o servidor so ENVIA lembrete.
       const sock = lib.default({
         auth: state,
         version: versao,
@@ -3031,7 +3039,17 @@ async function waAbrirConexaoInterna(conta, esperarMs, opcoes) {
         printQRInTerminal: false,
         markOnlineOnConnect: false,
         syncFullHistory: false,
+        shouldSyncHistoryMessage: () => false,
         generateHighQualityLinkPreview: false,
+        // Sem store de mensagens: retry de envio nao precisa
+        // reler mensagem antiga; devolver undefined e o padrao
+        // leve (nada fica guardado em memoria).
+        getMessage: async () => undefined,
+        connectTimeoutMs: 30000,
+        defaultQueryTimeoutMs: 30000,
+        keepAliveIntervalMs: 30000,
+        retryRequestDelayMs: 1000,
+        maxMsgRetryCount: 2,
         browser: lib.Browsers
           ? lib.Browsers.ubuntu('Chrome')
           : ['Ubuntu', 'Chrome', '22.04'],
@@ -3087,6 +3105,7 @@ async function waAbrirConexaoInterna(conta, esperarMs, opcoes) {
             const estavaConectado = cx.estado === 'conectado';
             const pareado = cx.pareado || waCredsPareadas(cx.credsRef);
             cx.sock = null;
+            cx.credsRef = null; // v515: libera pro GC
             cx.qr = null;
             cx.codigoPareamento = '';
             cx.ultimoCodigo = codigo || 0;
@@ -3161,8 +3180,16 @@ function waResolverAguardando(cx) {
 function waFecharSocket(contaId) {
   const cx = waConexoes.get(contaId);
   if (cx && cx.sock) {
-    try { cx.sock.end(undefined); } catch (e) { /* ja fechado */ }
+    const sock = cx.sock;
     cx.sock = null;
+    // v515: solta listeners e referencias pro GC recolher o
+    // socket inteiro (ele segura chaves/store em memoria).
+    try { if (sock.ev && sock.ev.removeAllListeners) {
+      sock.ev.removeAllListeners();
+    } } catch (e) { /* ja fechado */ }
+    try { sock.end(undefined); } catch (e) { /* ja fechado */ }
+    cx.credsRef = null;
+    cx.qr = null;
     if (cx.estado === 'conectado') {
       // Sessao continua guardada; so o socket dorme ate o proximo envio.
     } else if (cx.estado !== 'aguardando_qr') {
