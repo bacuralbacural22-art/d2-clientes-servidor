@@ -205,7 +205,17 @@ const DATABASE_URL = (process.env.DATABASE_URL || '').trim();
 // sobe um processo novo em segundos, em vez de ficar pendurado no 502.
 // Limites ajustaveis por variavel de ambiente (o Daniel nao precisa
 // mexer; os padroes ja sao seguros pro plano gratis de 512 MB).
-const VIGIA_MEMORIA_MB = parseInt(process.env.VIGIA_MEMORIA_MB || '420', 10);
+// v514: 420 MB/2 leituras era apertado demais com o socket do
+// WhatsApp (Baileys) aberto no plano gratis de 512 MB: o vigia
+// derrubava o processo em uso normal e o Render respondia 502
+// ate subir outro (flap de 2026-12-19). Agora so reinicia com
+// RSS acima de 480 MB em 4 leituras seguidas (2 min) — perto do
+// limite real, sustentado, nao um pico de sincronizacao/envio.
+const VIGIA_MEMORIA_MB = parseInt(process.env.VIGIA_MEMORIA_MB || '480', 10);
+const VIGIA_MEMORIA_LEITURAS = parseInt(
+  process.env.VIGIA_MEMORIA_LEITURAS || '4', 10);
+const VIGIA_MEMORIA_INTERVALO_MS = parseInt(
+  process.env.VIGIA_MEMORIA_INTERVALO_MS || '30000', 10);
 const VIGIA_LOOP_MS = parseInt(process.env.VIGIA_LOOP_MS || '60000', 10);
 let encerrando = false;
 function reiniciarProcesso(motivo) {
@@ -220,9 +230,17 @@ process.on('uncaughtException', (e) => {
   console.error('Erro fatal nao tratado:', (e && e.stack) || e);
   reiniciarProcesso('excecao nao capturada');
 });
+// v514: rejeicao sem tratamento NAO derruba mais o processo.
+// A biblioteca do WhatsApp (Baileys) emite rejeicoes internas ao
+// fechar/reconectar socket; tratar isso como fatal fazia o
+// servidor cair e voltar (502/200) a cada tentativa de envio ou
+// sincronizacao. Registra no log e segue: rotas HTTP tem
+// try/catch proprio e devolvem JSON. Excecao nao capturada
+// (uncaughtException, acima) continua fatal, porque ai o estado
+// do processo e desconhecido.
 process.on('unhandledRejection', (e) => {
-  console.error('Promessa rejeitada sem tratamento:', (e && e.stack) || e);
-  reiniciarProcesso('promessa rejeitada sem tratamento');
+  console.error('Promessa rejeitada sem tratamento (segue no ar):',
+    String((e && e.message) || e).slice(0, 300));
 });
 // Vigia do loop de eventos num processinho separado (shell, quase sem
 // memoria): o servidor "bate o coracao" num arquivo a cada 5s; se o
@@ -282,14 +300,15 @@ setInterval(() => {
   if (rssMb > VIGIA_MEMORIA_MB) {
     memoriaAltaSeguida++;
     console.error('Memoria alta: RSS ' + rssMb + ' MB (limite '
-      + VIGIA_MEMORIA_MB + ' MB), leitura ' + memoriaAltaSeguida + ' de 2.');
-    if (memoriaAltaSeguida >= 2) {
+      + VIGIA_MEMORIA_MB + ' MB), leitura ' + memoriaAltaSeguida
+      + ' de ' + VIGIA_MEMORIA_LEITURAS + '.');
+    if (memoriaAltaSeguida >= VIGIA_MEMORIA_LEITURAS) {
       reiniciarProcesso('memoria acima do limite seguro (' + rssMb + ' MB)');
     }
   } else {
     memoriaAltaSeguida = 0;
   }
-}, 30000).unref();
+}, VIGIA_MEMORIA_INTERVALO_MS).unref();
 
 // ---------- persistencia ----------
 // O estado inteiro fica no objeto `db`. Com DATABASE_URL (PostgreSQL do
@@ -2909,10 +2928,38 @@ function waEstadoPublico(contaId, temSessao) {
     erro: (cx && cx.ultimoErro) || '', diagnostico: diag };
 }
 
+// v514: uma abertura de socket por conta de cada vez. Sem isso,
+// agendador + tela de status/teste ao mesmo tempo criavam dois
+// sockets Baileys pra mesma sessao (memoria dobrada, listeners
+// duplicados, rejeicoes internas) e o processo caia no vigia de
+// memoria/rejeicao. Quem chega durante uma abertura espera ela
+// terminar e reaproveita o resultado.
+const waAbrindo = new Map(); // contaId -> promessa em andamento
+async function waAbrirConexao(conta, esperarMs, opcoes) {
+  const emAndamento = waAbrindo.get(conta.id);
+  if (emAndamento) {
+    const resultado = await emAndamento.catch(() => null);
+    if (!(opcoes && opcoes.novo)) {
+      return resultado
+        || waEstadoPublico(conta.id, await waTemSessao(conta.id));
+    }
+    // Pedido de conexao nova do zero: espera a atual terminar e
+    // so entao abre a nova (nunca duas ao mesmo tempo).
+  }
+  const promessa = waAbrirConexaoInterna(conta, esperarMs, opcoes);
+  waAbrindo.set(conta.id, promessa);
+  try {
+    return await promessa;
+  } finally {
+    if (waAbrindo.get(conta.id) === promessa) {
+      waAbrindo.delete(conta.id);
+    }
+  }
+}
 // Abre (ou reaproveita) a conexao da conta. Resolve quando conectar,
 // quando o QR aparecer ou quando falhar/timeout — quem chama decide
 // o que fazer com cada estado. Nunca lanca excecao pra fora.
-async function waAbrirConexao(conta, esperarMs, opcoes) {
+async function waAbrirConexaoInterna(conta, esperarMs, opcoes) {
   const forcarNovo = !!(opcoes && opcoes.novo);
   const contaId = conta.id;
   if (WHATSAPP_MOCK) {
@@ -2939,6 +2986,15 @@ async function waAbrirConexao(conta, esperarMs, opcoes) {
     await waLimparSessaoParcial(contaId);
   }
   cx = waConexoes.get(contaId);
+  // v514: backoff de reconexao. Se o socket acabou de cair, nao
+  // martela o WhatsApp (nem a memoria) reabrindo a cada chamada;
+  // espera a janela crescer (15s, 30s, 60s... ate 5 min). Pedido
+  // explicito do usuario (novo/teste) ignora a espera.
+  if (cx && !cx.sock && !forcarNovo
+      && !(opcoes && opcoes.ignorarBackoff)
+      && cx.proximaTentativaEm && cx.proximaTentativaEm > Date.now()) {
+    return waEstadoPublico(contaId, await waTemSessao(contaId));
+  }
   if (cx && cx.sock && (cx.estado === 'conectado'
       || cx.estado === 'aguardando_qr' || cx.estado === 'aguardando_codigo'
       || cx.estado === 'conectando')) {
@@ -3013,6 +3069,8 @@ async function waAbrirConexao(conta, esperarMs, opcoes) {
             cx.ultimoErro = '';
             cx.ultimoCodigo = 0;
             cx.reconexoes = 0;
+            cx.falhasSeguidas = 0;
+            cx.proximaTentativaEm = 0;
             if (persistirAuth) persistirAuth(true);
             const eu = sock.user || {};
             cx.numero = waNumeroDoJid(eu.phoneNumber || eu.id);
@@ -3050,6 +3108,9 @@ async function waAbrirConexao(conta, esperarMs, opcoes) {
               // vezes pra concluir, sem pedir QR de novo.
               cx.estado = estavaConectado ? 'conectado' : 'conectando';
               cx.reconexoes = (cx.reconexoes || 0) + 1;
+              cx.falhasSeguidas = (cx.falhasSeguidas || 0) + 1;
+              cx.proximaTentativaEm = Date.now() + Math.min(
+                300000, 15000 * Math.pow(2, cx.falhasSeguidas - 1));
               if (!estavaConectado && cx.reconexoes <= 3) {
                 const t = setTimeout(() => {
                   if (waConexoes.get(contaId) === cx && !cx.sock) {
@@ -3111,13 +3172,14 @@ function waFecharSocket(contaId) {
 }
 // Garante socket aberto e conectado (reconecta com a sessao guardada,
 // sem QR novo). Devolve o socket ou null.
-async function waGarantirConectado(conta, timeoutMs) {
+async function waGarantirConectado(conta, timeoutMs, opcoes) {
   if (WHATSAPP_MOCK) return { mock: true };
   const limite = Date.now() + (timeoutMs || 60000);
   while (Date.now() < limite) {
     const cx = waConexoes.get(conta.id);
     if (cx && cx.sock && cx.estado === 'conectado') return cx.sock;
-    const estado = await waAbrirConexao(conta, 20000);
+    const estado = await waAbrirConexao(conta, 20000,
+      { ignorarBackoff: !!(opcoes && opcoes.ignorarBackoff) });
     if (estado.estado === 'conectado') {
       const cx2 = waConexoes.get(conta.id);
       if (cx2 && cx2.sock) return cx2.sock;
@@ -3338,8 +3400,13 @@ function waDormir(ms) {
   });
 }
 let waAgendadorRodando = false;
+let waAgendadorPendente = false;
 async function waRodarAgendador() {
-  if (waAgendadorRodando) return;
+  // v514: pedido durante um lote em andamento (ex.: reenviar-hoje
+  // tocado enquanto o lote anterior dorme 5s) nao se perde mais:
+  // marca pendente e roda de novo ao terminar, em vez de esperar
+  // o proximo minuto (ou parecer que o botao nao fez nada).
+  if (waAgendadorRodando) { waAgendadorPendente = true; return; }
   waAgendadorRodando = true;
   try {
     for (const email of Object.keys(db.contas)) {
@@ -3368,7 +3435,12 @@ async function waRodarAgendador() {
       const devidos = waClientesDevidos(conta, config, agoraMs);
       diag.devidos = devidos.length;
       diag.motivo = devidos.length ? 'enviando' : 'nenhum_devido';
+      // v514: nada devido = nenhum socket aberto. O agendador roda
+      // a cada minuto, mas so conecta no WhatsApp quando ha
+      // lembrete pra enviar (antes o socket podia ficar aberto
+      // apos falha e o ciclo seguinte reabria por cima).
       if (!devidos.length) continue;
+      try {
       let primeiro = true;
       for (const devido of devidos) {
         if (enviadosHoje >= WHATSAPP_LIMITE_DIA) break;
@@ -3439,13 +3511,23 @@ async function waRodarAgendador() {
       // Conecta sob demanda e desconecta depois do lote; espera 5s
       // com o socket aberto pra confirmacao nao se perder no fechamento.
       if (enviadosHoje > 0) await waDormir(5000);
-      waFecharSocket(conta.id);
+      } finally {
+        // v514: fecha o socket sempre (sucesso, falha ou excecao),
+        // pra nao acumular socket/memoria entre verificacoes.
+        waFecharSocket(conta.id);
+      }
     }
   } catch (e) {
     console.error('WhatsApp: erro no agendador:',
       String((e && e.message) || e).slice(0, 200));
   } finally {
     waAgendadorRodando = false;
+    if (waAgendadorPendente) {
+      waAgendadorPendente = false;
+      const tPend = setTimeout(
+        () => { waRodarAgendador().catch(() => {}); }, 500);
+      if (tPend.unref) tPend.unref();
+    }
   }
 }
 setTimeout(() => { waRodarAgendador().catch(() => {}); }, 20000).unref();
@@ -3453,6 +3535,12 @@ setInterval(() => { waRodarAgendador().catch(() => {}); }, 60000).unref();
 
 // Rotas /whatsapp/* (autenticadas pela sessao da conta, igual backup).
 async function waTratarRota(req, res, url) {
+  // v514: a rota inteira dentro do try. Antes, readBody/sessao/
+  // config ficavam fora e responderEstado era devolvido sem
+  // await: uma rejeicao escapava pro unhandledRejection e, com
+  // o handler antigo, derrubava o processo (502/DOCTYPE na tela
+  // e "End of input" no aplicativo). Agora sempre JSON.
+  try {
   const body = await readBody(req);
   if (body.sessao_token && sessaoInvalidada(body.sessao_token)) {
     return sendJson(res, 401, ERRO_SESSAO_INVALIDA);
@@ -3485,14 +3573,14 @@ async function waTratarRota(req, res, url) {
   };
   try {
     if (url.pathname === '/whatsapp/status') {
-      return responderEstado();
+      return await responderEstado();
     }
     if (url.pathname === '/whatsapp/conectar') {
       if (WHATSAPP_MOCK) {
         config.mock_conectado = true;
         await waSalvarConfig(conta.id);
         waMarcarConectadoPainel(conta, true);
-        return responderEstado();
+        return await responderEstado();
       }
       if (!carregarBaileys()) {
         return sendJson(res, 503, {
@@ -3503,7 +3591,7 @@ async function waTratarRota(req, res, url) {
         });
       }
       await waAbrirConexao(conta, 25000, { novo: body.novo === true });
-      return responderEstado();
+      return await responderEstado();
     }
     if (url.pathname === '/whatsapp/pareamento') {
       // Alternativa sem QR: codigo de 8 caracteres digitado no
@@ -3514,7 +3602,7 @@ async function waTratarRota(req, res, url) {
         config.mock_conectado = true;
         await waSalvarConfig(conta.id);
         waMarcarConectadoPainel(conta, true);
-        return responderEstado({ codigo_pareamento: 'TESTE123' });
+        return await responderEstado({ codigo_pareamento: 'TESTE123' });
       }
       if (!carregarBaileys()) {
         return sendJson(res, 503, {
@@ -3533,13 +3621,13 @@ async function waTratarRota(req, res, url) {
         });
       }
       const info = await waInfoSessao(conta.id);
-      if (info.pareada) return responderEstado();
+      if (info.pareada) return await responderEstado();
       let cx = waConexoes.get(conta.id);
       const agora = Date.now();
       if (cx && cx.estado === 'aguardando_codigo'
           && cx.codigoPareamento && cx.codigoEm
           && agora - cx.codigoEm < 90000) {
-        return responderEstado();
+        return await responderEstado();
       }
       if (cx && cx.ultimoPedidoCodigo
           && agora - cx.ultimoPedidoCodigo < 60000) {
@@ -3588,7 +3676,7 @@ async function waTratarRota(req, res, url) {
           diagnostico: waDiagnostico(conta.id),
         });
       }
-      return responderEstado();
+      return await responderEstado();
     }
     if (url.pathname === '/whatsapp/desconectar') {
       const cx = waConexoes.get(conta.id);
@@ -3602,7 +3690,7 @@ async function waTratarRota(req, res, url) {
       await waApagarRegistro(conta.id).catch(() => {});
       await waSalvarConfig(conta.id);
       waMarcarConectadoPainel(conta, false);
-      return responderEstado();
+      return await responderEstado();
     }
     if (url.pathname === '/whatsapp/config') {
       if (typeof body.ativo === 'boolean') config.ativo = body.ativo;
@@ -3618,7 +3706,7 @@ async function waTratarRota(req, res, url) {
           () => { waRodarAgendador().catch(() => {}); }, 2000);
         if (tCfg.unref) tCfg.unref();
       }
-      return responderEstado();
+      return await responderEstado();
     }
     if (url.pathname === '/whatsapp/reenviar-hoje') {
       // v513 (teste/recuperacao): apaga as marcas de envio de HOJE
@@ -3646,7 +3734,7 @@ async function waTratarRota(req, res, url) {
       const tReenvio = setTimeout(
         () => { waRodarAgendador().catch(() => {}); }, 500);
       if (tReenvio.unref) tReenvio.unref();
-      return responderEstado({
+      return await responderEstado({
         reenvio_solicitado: true,
         registros_limpos: limpos,
         mensagem: 'Pronto: apaguei as marcas de envio de hoje ('
@@ -3693,10 +3781,11 @@ async function waTratarRota(req, res, url) {
             });
           }
           registrarTeste(true, 'mock', 'confirmado');
-          return responderEstado({ teste_enviado: true,
+          return await responderEstado({ teste_enviado: true,
             numero: '5500000000000', teste_ack: 'confirmado' });
         }
-        const sock = await waGarantirConectado(conta, 60000);
+        const sock = await waGarantirConectado(conta, 60000,
+          { ignorarBackoff: true });
         if (!sock) {
           registrarTeste(false, 'sem_conexao', '');
           return sendJson(res, 400, {
@@ -3742,9 +3831,10 @@ async function waTratarRota(req, res, url) {
           resultado.ack);
         console.log('WhatsApp: teste enviado (conta ' + conta.id
           + ', ack ' + resultado.ack + ').');
-        return responderEstado({ teste_enviado: true, numero,
+        return await responderEstado({ teste_enviado: true, numero,
           teste_ack: resultado.ack });
       } catch (e) {
+        waFecharSocket(conta.id);
         const detalhe = String((e && e.message) || e).slice(0, 160);
         registrarTeste(false, detalhe, '');
         console.error('WhatsApp: falha no teste (conta ' + conta.id
@@ -3768,10 +3858,19 @@ async function waTratarRota(req, res, url) {
       codigo: 'whatsapp_erro',
     });
   }
+  } catch (e) {
+    console.error('WhatsApp: erro na rota ' + url.pathname + ':',
+      String((e && e.message) || e).slice(0, 200));
+    return sendJson(res, 500, {
+      erro: 'Erro no lembrete automático. Tente de novo em instantes.',
+      codigo: 'whatsapp_erro',
+    });
+  }
 }
 
 // ---------- HTTP ----------
 function sendJson(res, code, obj) {
+  if (res.headersSent) { try { res.end(); } catch (_) {} return; }
   const data = JSON.stringify(obj);
   res.writeHead(code, { 'Content-Type': 'application/json; charset=utf-8' });
   res.end(data);
@@ -4725,7 +4824,7 @@ const server = http.createServer(async (req, res) => {
 
 // ----- WhatsApp automatico via QR (v5.9 TESTE) -----
     if (req.method === 'POST' && url.pathname.startsWith('/whatsapp/')) {
-      return waTratarRota(req, res, url);
+      return await waTratarRota(req, res, url);
     }
 
     return sendJson(res, 404, { erro: 'rota nao encontrada' });
