@@ -2821,8 +2821,49 @@ function waNumeroDoJid(jid) {
     .replace(/\D/g, '');
   return (digitos.length >= 10 && digitos.length <= 15) ? digitos : '';
 }
+// v513: resumo dos registros de envio de HOJE pra diagnostico
+// (sem numero/nome/conteudo): quantas tentativas e o registro mais
+// recente. E o que faltava pra ver por que devidos=0/enviados=1.
+function waResumoHoje(config, hojeTexto) {
+  const resumo = { tentativas_hoje: 0, ultimo_registro: null };
+  if (!config || !config.enviados) return resumo;
+  const sufixo = '|' + hojeTexto;
+  for (const chave of Object.keys(config.enviados)) {
+    if (!chave.endsWith(sufixo)) continue;
+    const reg = config.enviados[chave];
+    if (!reg || typeof reg !== 'object') continue;
+    resumo.tentativas_hoje += (reg.tentativas || 1);
+    if (!resumo.ultimo_registro
+        || (reg.ts || 0) > (resumo.ultimo_registro.em || 0)) {
+      resumo.ultimo_registro = {
+        em: reg.ts || 0,
+        ok: !!reg.ok,
+        ack: reg.ack || '',
+        tentativas: reg.tentativas || 1,
+        erro: String(reg.erro || '').slice(0, 160),
+        destino_tipo: reg.destino_tipo || '',
+      };
+    }
+  }
+  return resumo;
+}
 function waDiagnostico(contaId) {
   const cx = waConexoes.get(contaId);
+  // Agendador: junta o diag em memoria com o resumo de hoje da
+  // config em cache (aparece mesmo antes da 1a verificacao apos
+  // reiniciar o servidor).
+  let agendador = waDiagAgendador.get(contaId) || null;
+  const configCache = waConfigs.get(contaId);
+  if (configCache) {
+    const resumo = waResumoHoje(configCache, waDataFortaleza(Date.now()));
+    agendador = Object.assign({}, agendador || {}, resumo);
+    if (resumo.ultimo_registro && !agendador.ultimo_ack) {
+      agendador.ultimo_ack = resumo.ultimo_registro.ack;
+      agendador.ultimo_destino_tipo =
+        resumo.ultimo_registro.destino_tipo;
+      agendador.ultimo_envio = resumo.ultimo_registro.em;
+    }
+  }
   return {
     biblioteca: 'baileys 7.2.4',
     versao_web: (cx && cx.versaoWeb) || '',
@@ -2832,7 +2873,7 @@ function waDiagnostico(contaId) {
     tentativas: (cx && cx.tentativas) || 0,
     sessao_parcial_limpa: !!(cx && cx.parcialLimpa),
     ultimo_teste: (cx && cx.ultimoTeste) || null,
-    agendador: waDiagAgendador.get(contaId) || null,
+    agendador,
   };
 }
 function waEstadoPublico(contaId, temSessao) {
@@ -3099,25 +3140,13 @@ function waComTimeout(promessa, ms, rotulo) {
     if (t.unref) t.unref();
   })]);
 }
-// Baileys 7: sessoes novas sao LID. Pra cliente, resolve PN->LID pela
-// biblioteca (getLIDForPN) e cai pro JID de telefone se nao houver
-// mapeamento. Pro proprio numero (teste) usa sempre o JID de telefone,
-// que e a conversa consigo mesmo.
+// v513: destino SEMPRE o JID de telefone (numero@s.whatsapp.net).
+// Antes resolvia PN->LID (getLIDForPN): no teste do Daniel o envio
+// via LID foi registrado como enviado/confirmado mas a mensagem
+// nunca apareceu na conversa do numero do cliente. Telefone e a
+// conversa que o cliente ve; LID fica fora do caminho.
 async function waResolverDestino(sock, numeroDigitos, proprio) {
-  const pnJid = numeroDigitos + '@s.whatsapp.net';
-  if (proprio) return { jid: pnJid, tipo: 'telefone' };
-  try {
-    const mapa = sock && sock.signalRepository
-      && sock.signalRepository.lidMapping;
-    if (mapa && typeof mapa.getLIDForPN === 'function') {
-      const lid = await waComTimeout(
-        Promise.resolve(mapa.getLIDForPN(pnJid)), 8000, 'lid_timeout');
-      if (lid && String(lid).endsWith('@lid')) {
-        return { jid: String(lid), tipo: 'lid' };
-      }
-    }
-  } catch (e) { /* sem mapeamento: usa o telefone */ }
-  return { jid: pnJid, tipo: 'telefone' };
+  return { jid: numeroDigitos + '@s.whatsapp.net', tipo: 'telefone' };
 }
 // Envia e espera a confirmacao do servidor do WhatsApp
 // (messages.update com status >= 2 = SERVER_ACK). Status 0 = erro.
@@ -3180,11 +3209,7 @@ async function waEnviarTexto(conta, numeroDigitos, texto, opcoes) {
   }
   const sock = await waGarantirConectado(conta, 60000);
   if (!sock) throw new Error('whatsapp_desconectado');
-  // Na repeticao (tentativa > 1) forca o JID de telefone: se o LID
-  // nao confirmou da primeira vez, nao adianta repetir no mesmo destino.
-  const destino = (opcoes && opcoes.forcarTelefone)
-    ? { jid: numeroDigitos + '@s.whatsapp.net', tipo: 'telefone' }
-    : await waResolverDestino(sock, numeroDigitos, false);
+  const destino = await waResolverDestino(sock, numeroDigitos, false);
   const resultado = await waEnviarConfirmado(sock, destino.jid, texto);
   console.log('WhatsApp: envio para cliente (' + destino.tipo
     + ', ack ' + resultado.ack + ').');
@@ -3326,6 +3351,8 @@ async function waRodarAgendador() {
       diag.ativo = !!config.ativo;
       diag.clientes_backup = waClientesDoBackup(conta).length;
       diag.backup_em = (conta.backup && conta.backup.atualizado_em) || 0;
+      Object.assign(diag,
+        waResumoHoje(config, waDataFortaleza(Date.now())));
       waDiagAgendador.set(conta.id, diag);
       if (!config.ativo) { diag.motivo = 'desligado'; continue; }
       const temSessao = WHATSAPP_MOCK
@@ -3357,8 +3384,7 @@ async function waRodarAgendador() {
         const texto = waMontarMensagem(devido.cliente, config, Date.now());
         try {
           const resultado = await waEnviarTexto(
-            conta, devido.numero, texto,
-            { forcarTelefone: devido.tentativa > 1 });
+            conta, devido.numero, texto);
           diag.ultimo_ack = (resultado && resultado.ack) || '';
           diag.ultimo_destino_tipo =
             (resultado && resultado.destino_tipo) || '';
@@ -3404,6 +3430,11 @@ async function waRodarAgendador() {
           break;
         }
         await waSalvarConfig(conta.id);
+        Object.assign(diag, waResumoHoje(config, hojeTexto));
+        // devidos recalculado apos o lote (senao a foto mostra o
+        // numero de antes do envio ate a proxima verificacao).
+        diag.devidos = waClientesDevidos(conta, config,
+          Date.now()).length;
       }
       // Conecta sob demanda e desconecta depois do lote; espera 5s
       // com o socket aberto pra confirmacao nao se perder no fechamento.
@@ -3588,6 +3619,41 @@ async function waTratarRota(req, res, url) {
         if (tCfg.unref) tCfg.unref();
       }
       return responderEstado();
+    }
+    if (url.pathname === '/whatsapp/reenviar-hoje') {
+      // v513 (teste/recuperacao): apaga as marcas de envio de HOJE
+      // desta conta (registros + contagem do dia) e dispara o
+      // agendador na hora, pra lembrete devido de hoje sair de novo
+      // mesmo se um envio anterior foi registrado sem chegar.
+      const hojeTexto = waDataFortaleza(Date.now());
+      const sufixo = '|' + hojeTexto;
+      let limpos = 0;
+      for (const chave of Object.keys(config.enviados)) {
+        if (chave.endsWith(sufixo)) {
+          delete config.enviados[chave];
+          limpos++;
+        }
+      }
+      delete config.contagem_dia[hojeTexto];
+      await waSalvarConfig(conta.id);
+      const diag = waDiagAgendador.get(conta.id) || {};
+      Object.assign(diag, waResumoHoje(config, hojeTexto));
+      diag.enviados_hoje = 0;
+      diag.motivo = 'reenvio_solicitado';
+      waDiagAgendador.set(conta.id, diag);
+      console.log('WhatsApp: reenvio de hoje solicitado (conta '
+        + conta.id + ', registros limpos ' + limpos + ').');
+      const tReenvio = setTimeout(
+        () => { waRodarAgendador().catch(() => {}); }, 500);
+      if (tReenvio.unref) tReenvio.unref();
+      return responderEstado({
+        reenvio_solicitado: true,
+        registros_limpos: limpos,
+        mensagem: 'Pronto: apaguei as marcas de envio de hoje ('
+          + limpos + ') e pedi pro servidor enviar de novo os '
+          + 'lembretes devidos de hoje. Espere 1 a 2 minutos e '
+          + 'confira o WhatsApp.',
+      });
     }
     if (url.pathname === '/whatsapp/teste') {
       const temSessao = WHATSAPP_MOCK
