@@ -1587,6 +1587,9 @@ function dadosAdmin() {
       tipos_servicos: backup ? backup.tipos : [],
       servicos_sem_cliente: backup ? backup.cadastrados_sem_cliente : [],
       backup_em: backup ? backup.atualizado_em : null,
+      // WhatsApp automatico (v5.8 teste): so conectado sim/nao,
+      // nunca sessao, numero nem conversa no painel.
+      whatsapp_conectado: !!conta.whatsapp_conectado,
       // Localizacao aproximada pela internet (cidade/UF/pais + visto
       // em); null enquanto a conta nao abrir o aplicativo de novo.
       localizacao: (conta.localizacao && conta.localizacao.cidade)
@@ -2487,6 +2490,764 @@ function readForm(req) {
     });
     req.on('error', () => resolve({}));
   });
+}
+
+// ---------- WhatsApp automatico via QR (v5.8 TESTE) ----------
+// Lembrete de vencimento automatico: o comprador conecta o WhatsApp
+// dele escaneando um QR (igual WhatsApp Web) e o servidor manda a
+// mensagem do lembrete de cada cliente no dia/horario configurados
+// no cadastro. Sem chatbot, sem campanha. DESLIGADO por padrao: so
+// usa quem conectar e ativar na tela do app, com aviso de risco
+// (metodo nao oficial, numero pode ser restringido/banido).
+//
+// A sessao (auth state do Baileys) e a "chave" do WhatsApp do
+// comprador: fica CRIPTOGRAFADA (AES-256-GCM, chave derivada da
+// chave de assinatura do servidor) numa tabela separada do Neon
+// (d2_whatsapp), nunca no JSON principal, nunca no painel, nunca em
+// log. Sem DATABASE_URL (teste local), vai para um arquivo local
+// tambem criptografado. O painel do dono mostra no maximo
+// conectado sim/nao por conta (conta.whatsapp_conectado).
+//
+// O envio conecta sob demanda, manda com freios (intervalo de
+// 30-90s entre mensagens, no maximo 30 por dia por conta, horario
+// do cliente ou comercial 8h-20h America/Fortaleza, uma vez por
+// cliente/dia, nunca bloqueado/deletado/sem celular) e desconecta
+// depois. Falha aqui nunca derruba o servidor: tudo em try/catch e
+// a biblioteca so e carregada quando alguem usa a funcao.
+const WHATSAPP_MOCK = process.env.WHATSAPP_MOCK === '1';
+const WHATSAPP_LIMITE_DIA = 30;
+const WA_ARQUIVO = path.join(__dirname, 'whatsapp-sessoes.json');
+let baileysLib = null;
+let baileysErro = '';
+function carregarBaileys() {
+  if (baileysLib || baileysErro) return baileysLib;
+  try {
+    baileysLib = require('@whiskeysockets/baileys');
+  } catch (e) {
+    baileysErro = 'dependencia ausente';
+    console.error('WhatsApp: biblioteca @whiskeysockets/baileys nao '
+      + 'instalada (suba o package.json novo junto).');
+  }
+  return baileysLib;
+}
+const waLogger = {
+  level: 'silent',
+  trace() {}, debug() {}, info() {}, warn() {}, error() {}, fatal() {},
+  child() { return waLogger; },
+};
+// contaId -> {sock, estado, qr, numero, ultimoErro, aguardando: []}
+const waConexoes = new Map();
+// contaId -> {ativo, chave_pix, modelo, enviados:{}, contagem_dia:{}}
+const waConfigs = new Map();
+const waMockEnviados = []; // so no modo WHATSAPP_MOCK (teste local)
+let waTabelaPronta = false;
+
+function waChaveCripto() {
+  return crypto.createHash('sha256')
+    .update('d2-whatsapp-sessao:' + CHAVE_ASSINATURA).digest();
+}
+function waCriptografar(texto) {
+  const iv = crypto.randomBytes(12);
+  const cifra = crypto.createCipheriv('aes-256-gcm', waChaveCripto(), iv);
+  const dados = Buffer.concat([cifra.update(texto, 'utf8'), cifra.final()]);
+  return [iv.toString('base64'), cifra.getAuthTag().toString('base64'),
+    dados.toString('base64')].join('.');
+}
+function waDescriptografar(texto) {
+  const partes = String(texto || '').split('.');
+  if (partes.length !== 3) return null;
+  try {
+    const decifra = crypto.createDecipheriv('aes-256-gcm',
+      waChaveCripto(), Buffer.from(partes[0], 'base64'));
+    decifra.setAuthTag(Buffer.from(partes[1], 'base64'));
+    return Buffer.concat([decifra.update(Buffer.from(partes[2], 'base64')),
+      decifra.final()]).toString('utf8');
+  } catch (e) { return null; }
+}
+
+// Persistencia da sessao/config: Neon (tabela separada) quando ha
+// banco; arquivo local criptografado sem banco (teste local).
+function waLerArquivo() {
+  try {
+    if (fs.existsSync(WA_ARQUIVO)) {
+      const dados = JSON.parse(fs.readFileSync(WA_ARQUIVO, 'utf8'));
+      if (dados && typeof dados === 'object') return dados;
+    }
+  } catch (e) { /* arquivo ilegivel: comeca vazio */ }
+  return {};
+}
+function waGravarArquivo(dados) {
+  const tmp = WA_ARQUIVO + '.tmp';
+  fs.writeFileSync(tmp, JSON.stringify(dados));
+  fs.renameSync(tmp, WA_ARQUIVO);
+}
+async function waGarantirTabela() {
+  if (!poolBanco || waTabelaPronta) return;
+  await poolBanco.query('CREATE TABLE IF NOT EXISTS d2_whatsapp ('
+    + 'conta_id TEXT PRIMARY KEY, sessao TEXT, config JSONB, '
+    + 'atualizado_em TIMESTAMPTZ NOT NULL DEFAULT now())');
+  waTabelaPronta = true;
+}
+// Devolve {sessao: textoCriptografado|null, config: objeto|null}.
+async function waCarregarRegistro(contaId) {
+  if (poolBanco) {
+    await waGarantirTabela();
+    const r = await poolBanco.query(
+      'SELECT sessao, config FROM d2_whatsapp WHERE conta_id = $1',
+      [contaId]);
+    if (!r.rows.length) return { sessao: null, config: null };
+    return { sessao: r.rows[0].sessao || null, config: r.rows[0].config || null };
+  }
+  const reg = waLerArquivo()[contaId] || {};
+  return { sessao: reg.sessao || null, config: reg.config || null };
+}
+async function waSalvarRegistro(contaId, sessaoCriptografada, config) {
+  if (poolBanco) {
+    await waGarantirTabela();
+    await poolBanco.query(
+      'INSERT INTO d2_whatsapp (conta_id, sessao, config, atualizado_em) '
+      + 'VALUES ($1, $2, $3::jsonb, now()) '
+      + 'ON CONFLICT (conta_id) DO UPDATE SET sessao = EXCLUDED.sessao, '
+      + 'config = EXCLUDED.config, atualizado_em = now()',
+      [contaId, sessaoCriptografada,
+        config ? JSON.stringify(config) : null]);
+    return;
+  }
+  const dados = waLerArquivo();
+  dados[contaId] = { sessao: sessaoCriptografada, config: config || null };
+  waGravarArquivo(dados);
+}
+async function waApagarRegistro(contaId) {
+  if (poolBanco) {
+    await waGarantirTabela();
+    await poolBanco.query('DELETE FROM d2_whatsapp WHERE conta_id = $1',
+      [contaId]);
+    return;
+  }
+  const dados = waLerArquivo();
+  delete dados[contaId];
+  waGravarArquivo(dados);
+}
+function waConfigPadrao() {
+  return { ativo: false, chave_pix: '', modelo: '',
+    enviados: {}, contagem_dia: {} };
+}
+async function waObterConfig(contaId) {
+  if (waConfigs.has(contaId)) return waConfigs.get(contaId);
+  let config = waConfigPadrao();
+  try {
+    const reg = await waCarregarRegistro(contaId);
+    if (reg.config && typeof reg.config === 'object') {
+      config = Object.assign(waConfigPadrao(), reg.config);
+      config.enviados = config.enviados || {};
+      config.contagem_dia = config.contagem_dia || {};
+    }
+  } catch (e) {
+    console.error('WhatsApp: erro lendo config:', descreverErroBanco(e));
+  }
+  waConfigs.set(contaId, config);
+  return config;
+}
+async function waSalvarConfig(contaId) {
+  const config = waConfigs.get(contaId) || waConfigPadrao();
+  // Limpa registros de envio com mais de 40 dias pra nao crescer.
+  const corte = Date.now() - 40 * DIA_MS;
+  for (const chave of Object.keys(config.enviados)) {
+    const reg = config.enviados[chave];
+    if (!reg || (reg.ts || 0) < corte) delete config.enviados[chave];
+  }
+  for (const dia of Object.keys(config.contagem_dia)) {
+    if (dia < waDataFortaleza(Date.now() - 40 * DIA_MS)) {
+      delete config.contagem_dia[dia];
+    }
+  }
+  try {
+    const reg = await waCarregarRegistro(contaId);
+    await waSalvarRegistro(contaId, reg.sessao, config);
+  } catch (e) {
+    console.error('WhatsApp: erro salvando config:', descreverErroBanco(e));
+  }
+}
+async function waTemSessao(contaId) {
+  try {
+    const reg = await waCarregarRegistro(contaId);
+    return !!reg.sessao;
+  } catch (e) { return false; }
+}
+function waMarcarConectadoPainel(conta, conectado) {
+  const valor = !!conectado;
+  if (conta.whatsapp_conectado !== valor) {
+    conta.whatsapp_conectado = valor;
+    salvar();
+  }
+}
+
+// Auth state do Baileys guardado num blob unico criptografado
+// {creds, chaves:{tipo:{id:valor}}} serializado com BufferJSON.
+async function waAuthState(contaId, lib) {
+  const reg = await waCarregarRegistro(contaId);
+  let guardado = null;
+  if (reg.sessao) {
+    const texto = waDescriptografar(reg.sessao);
+    if (texto) {
+      try { guardado = JSON.parse(texto, lib.BufferJSON.reviver); }
+      catch (e) { guardado = null; }
+    }
+  }
+  const creds = (guardado && guardado.creds) || lib.initAuthCreds();
+  const chaves = (guardado && guardado.chaves) || {};
+  let timerSalvar = null;
+  const persistir = () => {
+    if (timerSalvar) return;
+    timerSalvar = setTimeout(async () => {
+      timerSalvar = null;
+      try {
+        const texto = JSON.stringify({ creds, chaves },
+          lib.BufferJSON.replacer);
+        let config = waConfigs.get(contaId) || null;
+        if (!config) {
+          const regAtual = await waCarregarRegistro(contaId);
+          config = regAtual.config || null;
+        }
+        await waSalvarRegistro(contaId, waCriptografar(texto), config);
+      } catch (e) {
+        console.error('WhatsApp: erro salvando sessao:',
+          descreverErroBanco(e));
+      }
+    }, 1500);
+    if (timerSalvar.unref) timerSalvar.unref();
+  };
+  const state = {
+    creds,
+    keys: {
+      get: async (tipo, ids) => {
+        const saida = {};
+        const doTipo = chaves[tipo] || {};
+        for (const id of ids) {
+          let valor = doTipo[id];
+          if (valor && tipo === 'app-state-sync-key' && lib.proto) {
+            try {
+              valor = lib.proto.Message.AppStateSyncKeyData
+                .fromObject(valor);
+            } catch (e) { /* mantem como veio */ }
+          }
+          if (valor !== undefined) saida[id] = valor;
+        }
+        return saida;
+      },
+      set: async (dados) => {
+        for (const tipo of Object.keys(dados || {})) {
+          chaves[tipo] = chaves[tipo] || {};
+          for (const id of Object.keys(dados[tipo] || {})) {
+            const valor = dados[tipo][id];
+            if (valor) chaves[tipo][id] = valor;
+            else delete chaves[tipo][id];
+          }
+        }
+        persistir();
+      },
+    },
+  };
+  return { state, saveCreds: async () => persistir(),
+    tinhaSessao: !!guardado };
+}
+
+function waNumeroDoJid(jid) {
+  const digitos = String(jid || '').split('@')[0].split(':')[0]
+    .replace(/\D/g, '');
+  return (digitos.length >= 10 && digitos.length <= 15) ? digitos : '';
+}
+function waEstadoPublico(contaId, temSessao) {
+  const cx = waConexoes.get(contaId);
+  if (WHATSAPP_MOCK) {
+    return { estado: temSessao ? 'conectado' : 'desconectado',
+      qr: null, numero: temSessao ? '5500000000000' : '', mock: true };
+  }
+  if (cx && cx.estado === 'aguardando_qr' && cx.qr) {
+    return { estado: 'aguardando_qr', qr: cx.qr, numero: '' };
+  }
+  if (cx && cx.estado === 'conectado') {
+    return { estado: 'conectado', qr: null, numero: cx.numero || '' };
+  }
+  if (temSessao) {
+    // Sessao guardada valida: conecta sob demanda na hora de enviar.
+    return { estado: 'conectado', qr: null,
+      numero: (cx && cx.numero) || '' };
+  }
+  if (cx && cx.estado === 'conectando') {
+    return { estado: 'conectando', qr: null, numero: '' };
+  }
+  return { estado: 'desconectado', qr: null, numero: '',
+    erro: (cx && cx.ultimoErro) || '' };
+}
+
+// Abre (ou reaproveita) a conexao da conta. Resolve quando conectar,
+// quando o QR aparecer ou quando falhar/timeout — quem chama decide
+// o que fazer com cada estado. Nunca lanca excecao pra fora.
+async function waAbrirConexao(conta, esperarMs) {
+  const contaId = conta.id;
+  if (WHATSAPP_MOCK) {
+    return { estado: 'conectado', numero: '5500000000000', mock: true };
+  }
+  const lib = carregarBaileys();
+  if (!lib) return { estado: 'indisponivel', erro: 'biblioteca ausente' };
+  let cx = waConexoes.get(contaId);
+  if (cx && cx.sock && (cx.estado === 'conectado'
+      || cx.estado === 'aguardando_qr' || cx.estado === 'conectando')) {
+    if (cx.estado !== 'conectando' || !esperarMs) {
+      return waEstadoPublico(contaId, await waTemSessao(contaId));
+    }
+  } else {
+    cx = { sock: null, estado: 'conectando', qr: null, numero: '',
+      ultimoErro: '', aguardando: [] };
+    waConexoes.set(contaId, cx);
+    try {
+      const { state, saveCreds } = await waAuthState(contaId, lib);
+      let versao;
+      try {
+        const info = await lib.fetchLatestBaileysVersion();
+        if (info && info.version) versao = info.version;
+      } catch (e) { /* sem rede pra versao: usa a da biblioteca */ }
+      const sock = lib.default({
+        auth: state,
+        version: versao,
+        logger: waLogger,
+        printQRInTerminal: false,
+        markOnlineOnConnect: false,
+        syncFullHistory: false,
+        generateHighQualityLinkPreview: false,
+        browser: lib.Browsers
+          ? lib.Browsers.ubuntu('Chrome')
+          : ['Ubuntu', 'Chrome', '22.04'],
+      });
+      cx.sock = sock;
+      sock.ev.on('creds.update', () => {
+        saveCreds().catch(() => {});
+      });
+      sock.ev.on('connection.update', (atualizacao) => {
+        try {
+          const { connection, lastDisconnect, qr } = atualizacao || {};
+          if (qr) {
+            cx.qr = qr;
+            cx.estado = 'aguardando_qr';
+            waResolverAguardando(cx);
+          }
+          if (connection === 'open') {
+            cx.estado = 'conectado';
+            cx.qr = null;
+            cx.ultimoErro = '';
+            const eu = sock.user || {};
+            cx.numero = waNumeroDoJid(eu.phoneNumber || eu.id);
+            cx.jidProprio = eu.id || '';
+            waMarcarConectadoPainel(conta, true);
+            waResolverAguardando(cx);
+          }
+          if (connection === 'close') {
+            const codigo = lastDisconnect && lastDisconnect.error
+              && lastDisconnect.error.output
+              ? lastDisconnect.error.output.statusCode : 0;
+            const deslogado = lib.DisconnectReason
+              && codigo === lib.DisconnectReason.loggedOut;
+            const estavaConectado = cx.estado === 'conectado';
+            cx.sock = null;
+            cx.qr = null;
+            if (deslogado) {
+              // WhatsApp deslogou a sessao: apaga tudo e pede QR novo.
+              cx.estado = 'desconectado';
+              cx.numero = '';
+              cx.ultimoErro = 'A sessão foi desconectada no WhatsApp. '
+                + 'Conecte de novo pelo QR code.';
+              waMarcarConectadoPainel(conta, false);
+              waApagarRegistro(contaId).catch(() => {});
+            } else {
+              cx.estado = estavaConectado ? 'conectado' : 'desconectado';
+              if (!estavaConectado) {
+                cx.ultimoErro = 'Não consegui conectar no WhatsApp '
+                  + 'agora. Tente de novo em instantes.';
+              }
+            }
+            waResolverAguardando(cx);
+          }
+        } catch (e) { /* evento estranho nao derruba o servidor */ }
+      });
+    } catch (e) {
+      cx.estado = 'desconectado';
+      cx.sock = null;
+      cx.ultimoErro = 'Não consegui abrir a conexão com o WhatsApp.';
+      console.error('WhatsApp: erro abrindo conexao:',
+        String((e && e.message) || e).slice(0, 200));
+    }
+  }
+  if (esperarMs && cx.estado === 'conectando') {
+    await new Promise((resolve) => {
+      const timer = setTimeout(resolve, esperarMs);
+      if (timer.unref) timer.unref();
+      cx.aguardando.push(() => { clearTimeout(timer); resolve(); });
+    });
+  }
+  return waEstadoPublico(contaId, await waTemSessao(contaId));
+}
+function waResolverAguardando(cx) {
+  const lista = cx.aguardando.splice(0, cx.aguardando.length);
+  for (const resolver of lista) { try { resolver(); } catch (e) {} }
+}
+function waFecharSocket(contaId) {
+  const cx = waConexoes.get(contaId);
+  if (cx && cx.sock) {
+    try { cx.sock.end(undefined); } catch (e) { /* ja fechado */ }
+    cx.sock = null;
+    if (cx.estado === 'conectado') {
+      // Sessao continua guardada; so o socket dorme ate o proximo envio.
+    } else if (cx.estado !== 'aguardando_qr') {
+      cx.estado = 'desconectado';
+    }
+  }
+}
+// Garante socket aberto e conectado (reconecta com a sessao guardada,
+// sem QR novo). Devolve o socket ou null.
+async function waGarantirConectado(conta, timeoutMs) {
+  if (WHATSAPP_MOCK) return { mock: true };
+  const limite = Date.now() + (timeoutMs || 60000);
+  while (Date.now() < limite) {
+    const cx = waConexoes.get(conta.id);
+    if (cx && cx.sock && cx.estado === 'conectado') return cx.sock;
+    const estado = await waAbrirConexao(conta, 20000);
+    if (estado.estado === 'conectado') {
+      const cx2 = waConexoes.get(conta.id);
+      if (cx2 && cx2.sock) return cx2.sock;
+      // Conectado pela sessao guardada mas socket fechado: abre de novo.
+      const cx3 = waConexoes.get(conta.id);
+      if (cx3) cx3.estado = 'desconectado';
+      continue;
+    }
+    if (estado.estado === 'aguardando_qr'
+        || estado.estado === 'desconectado'
+        || estado.estado === 'indisponivel') {
+      return null; // precisa de QR novo ou nao da agora
+    }
+  }
+  return null;
+}
+async function waEnviarTexto(conta, numeroDigitos, texto) {
+  if (WHATSAPP_MOCK) {
+    waMockEnviados.push({ conta: conta.id, numero: numeroDigitos,
+      texto, em: Date.now() });
+    console.log('WhatsApp MOCK envio para ' + numeroDigitos + ': ' + texto);
+    return true;
+  }
+  const sock = await waGarantirConectado(conta, 60000);
+  if (!sock) throw new Error('whatsapp_desconectado');
+  const jid = numeroDigitos + '@s.whatsapp.net';
+  await sock.sendMessage(jid, { text: texto });
+  return true;
+}
+
+// ----- relogio America/Fortaleza (UTC-3, sem horario de verao) -----
+function waAgoraFortaleza(agoraMs) {
+  const d = new Date((agoraMs || Date.now()) + FUSO_MS);
+  return { ano: d.getUTCFullYear(), mes: d.getUTCMonth(),
+    dia: d.getUTCDate(), minutos: d.getUTCHours() * 60 + d.getUTCMinutes() };
+}
+function waDataFortaleza(ms) {
+  const a = waAgoraFortaleza(ms);
+  return a.ano + '-' + String(a.mes + 1).padStart(2, '0') + '-'
+    + String(a.dia).padStart(2, '0');
+}
+function waDiaCivilFortaleza(ms) { return diaCivil(ms); }
+function waFormatarData(ms) {
+  const a = waAgoraFortaleza(ms);
+  return String(a.dia).padStart(2, '0') + '/'
+    + String(a.mes + 1).padStart(2, '0') + '/' + a.ano;
+}
+function waFormatarReais(valor) {
+  const n = Number.isFinite(valor) ? valor : 0;
+  return 'R$ ' + n.toFixed(2).replace('.', ',');
+}
+function waDiasTexto(vencimentoMs, agoraMs) {
+  const d = waDiaCivilFortaleza(vencimentoMs)
+    - waDiaCivilFortaleza(agoraMs);
+  if (d === 0) return 'vence hoje';
+  if (d === 1) return 'vence amanhã';
+  if (d > 1) return 'faltam ' + d + ' dias';
+  if (d === -1) return 'venceu ontem';
+  return 'vencido há ' + (-d) + ' dias';
+}
+const WA_MODELO_PADRAO = 'Olá, {nome}! Passando pra lembrar que seu '
+  + 'plano vence em {vencimento} ({dias}). Valor: {valor}. '
+  + 'Para renovar, é só me chamar aqui. Obrigado! 🙏';
+function waMontarMensagem(cliente, config, agoraMs) {
+  const modelo = String(cliente.lembrete_mensagem || '').trim()
+    || String(config.modelo || '').trim() || WA_MODELO_PADRAO;
+  const pix = String(config.chave_pix || '').trim();
+  let msg = modelo
+    .replace(/\{nome\}/g, String(cliente.nome || '').trim())
+    .replace(/\{valor\}/g, waFormatarReais(cliente.valor))
+    .replace(/\{vencimento\}/g, waFormatarData(cliente.vencimento))
+    .replace(/\{dias\}/g, waDiasTexto(cliente.vencimento, agoraMs))
+    .replace(/\{pix\}/g, pix);
+  msg = msg.replace(/, !/g, '!').replace(/, \./g, '.');
+  if (!pix) {
+    msg = msg.replace(/^[ \t]*Chave Pix:[ \t]*\r?\n?/gm, '');
+  } else if (!modelo.includes('{pix}')) {
+    msg = msg.trim() + '\nChave Pix: ' + pix;
+  }
+  return msg.trim();
+}
+function waNormalizarNumero(celular) {
+  let digitos = String(celular || '').replace(/\D/g, '');
+  if (digitos.length === 10 || digitos.length === 11) digitos = '55' + digitos;
+  if ((digitos.length === 12 || digitos.length === 13)
+      && digitos.startsWith('55')) return digitos;
+  return '';
+}
+function waClientesDoBackup(conta) {
+  const b = conta && conta.backup;
+  if (!b || !b.dados) return [];
+  let parsed = null;
+  try { parsed = JSON.parse(b.dados); } catch (e) { return []; }
+  if (Array.isArray(parsed)) return parsed;
+  if (parsed && Array.isArray(parsed.clientes)) return parsed.clientes;
+  return [];
+}
+// Clientes que devem receber o lembrete automatico AGORA.
+function waClientesDevidos(conta, config, agoraMs) {
+  const agora = waAgoraFortaleza(agoraMs);
+  const hojeCivil = waDiaCivilFortaleza(agoraMs);
+  const hojeTexto = waDataFortaleza(agoraMs);
+  const devidos = [];
+  for (const cliente of waClientesDoBackup(conta)) {
+    if (!cliente || typeof cliente !== 'object') continue;
+    if (cliente.deletado || cliente.bloqueado) continue;
+    if (cliente.criar_lembrete === false) continue;
+    const vencimento = Number(cliente.vencimento) || 0;
+    if (!vencimento) continue;
+    const diasBruto = parseInt(cliente.lembrete_dias_antes, 10);
+    const diasAntes = Number.isFinite(diasBruto)
+      ? Math.max(0, Math.min(30, diasBruto)) : 3;
+    const diaLembrete = waDiaCivilFortaleza(vencimento) - diasAntes;
+    if (diaLembrete !== hojeCivil) continue;
+    let horarioMin = parseInt(cliente.lembrete_horario_min, 10);
+    if (!Number.isFinite(horarioMin) || horarioMin < 0
+        || horarioMin >= 24 * 60) horarioMin = 9 * 60;
+    if (agora.minutos < horarioMin) continue;
+    // Horario comercial 8h-20h, salvo horario escolhido pelo usuario
+    // fora dessa faixa (ai vale o horario dele, com 2h de tolerancia).
+    const comercial = horarioMin >= 8 * 60 && horarioMin <= 20 * 60;
+    if (comercial && agora.minutos > 20 * 60) continue;
+    if (!comercial && agora.minutos > horarioMin + 120) continue;
+    const numero = waNormalizarNumero(cliente.celular);
+    if (!numero) continue;
+    const chave = String(cliente.id || numero) + '|' + vencimento
+      + '|' + hojeTexto;
+    if (config.enviados[chave]) continue; // uma vez por cliente/dia
+    devidos.push({ cliente, numero, chave });
+  }
+  return devidos;
+}
+function waDormir(ms) {
+  return new Promise((resolve) => {
+    const t = setTimeout(resolve, ms);
+    if (t.unref) t.unref();
+  });
+}
+let waAgendadorRodando = false;
+async function waRodarAgendador() {
+  if (waAgendadorRodando) return;
+  waAgendadorRodando = true;
+  try {
+    for (const email of Object.keys(db.contas)) {
+      const conta = db.contas[email];
+      if (!conta || conta.bloqueada) continue;
+      const config = await waObterConfig(conta.id);
+      if (!config.ativo) continue;
+      const temSessao = WHATSAPP_MOCK
+        ? !!config.mock_conectado : await waTemSessao(conta.id);
+      if (!temSessao) continue;
+      const agoraMs = Date.now();
+      const hojeTexto = waDataFortaleza(agoraMs);
+      let enviadosHoje = config.contagem_dia[hojeTexto] || 0;
+      if (enviadosHoje >= WHATSAPP_LIMITE_DIA) continue;
+      const devidos = waClientesDevidos(conta, config, agoraMs);
+      if (!devidos.length) continue;
+      let primeiro = true;
+      for (const devido of devidos) {
+        if (enviadosHoje >= WHATSAPP_LIMITE_DIA) break;
+        if (!primeiro) {
+          // Freio anti-spam: 30-90s entre mensagens (teste local pode
+          // encurtar via WHATSAPP_INTERVALO_MS).
+          const intervalo = parseInt(
+            process.env.WHATSAPP_INTERVALO_MS || '', 10);
+          await waDormir(Number.isFinite(intervalo) && intervalo >= 0
+            ? intervalo : 30000 + Math.random() * 60000);
+        }
+        primeiro = false;
+        const texto = waMontarMensagem(devido.cliente, config, Date.now());
+        try {
+          await waEnviarTexto(conta, devido.numero, texto);
+          config.enviados[devido.chave] = { ts: Date.now(), ok: true };
+          enviadosHoje++;
+          config.contagem_dia[hojeTexto] = enviadosHoje;
+          console.log('WhatsApp: lembrete enviado (conta '
+            + conta.email + ', total hoje ' + enviadosHoje + ').');
+        } catch (e) {
+          // Registra a tentativa pra nao repetir a cada minuto; se a
+          // sessao caiu, para o lote desta conta.
+          config.enviados[devido.chave] = { ts: Date.now(), ok: false };
+          console.error('WhatsApp: falha enviando lembrete (conta '
+            + conta.email + '):',
+            String((e && e.message) || e).slice(0, 160));
+          await waSalvarConfig(conta.id);
+          break;
+        }
+        await waSalvarConfig(conta.id);
+      }
+      // Conecta sob demanda e desconecta depois do lote.
+      waFecharSocket(conta.id);
+    }
+  } catch (e) {
+    console.error('WhatsApp: erro no agendador:',
+      String((e && e.message) || e).slice(0, 200));
+  } finally {
+    waAgendadorRodando = false;
+  }
+}
+setTimeout(() => { waRodarAgendador().catch(() => {}); }, 20000).unref();
+setInterval(() => { waRodarAgendador().catch(() => {}); }, 60000).unref();
+
+// Rotas /whatsapp/* (autenticadas pela sessao da conta, igual backup).
+async function waTratarRota(req, res, url) {
+  const body = await readBody(req);
+  if (body.sessao_token && sessaoInvalidada(body.sessao_token)) {
+    return sendJson(res, 401, ERRO_SESSAO_INVALIDA);
+  }
+  const conta = contaDaSessao(body.sessao_token, body.licenca_token);
+  if (!conta) {
+    return sendJson(res, 401, {
+      erro: 'Entre na sua conta para usar o lembrete automático.',
+      codigo: 'sem_sessao',
+    });
+  }
+  registrarLocalizacao(conta, req);
+  const config = await waObterConfig(conta.id);
+  const responderEstado = async (extra) => {
+    const temSessao = WHATSAPP_MOCK
+      ? !!(config && config.mock_conectado)
+      : await waTemSessao(conta.id);
+    const estado = waEstadoPublico(conta.id, temSessao);
+    return sendJson(res, 200, Object.assign({
+      ok: true,
+      estado: estado.estado,
+      qr: estado.qr || null,
+      numero: estado.numero || '',
+      erro: estado.erro || '',
+      ativo: !!config.ativo,
+      limite_dia: WHATSAPP_LIMITE_DIA,
+    }, extra || {}));
+  };
+  try {
+    if (url.pathname === '/whatsapp/status') {
+      return responderEstado();
+    }
+    if (url.pathname === '/whatsapp/conectar') {
+      if (WHATSAPP_MOCK) {
+        config.mock_conectado = true;
+        await waSalvarConfig(conta.id);
+        waMarcarConectadoPainel(conta, true);
+        return responderEstado();
+      }
+      if (!carregarBaileys()) {
+        return sendJson(res, 503, {
+          erro: 'O servidor ainda não foi atualizado para o lembrete '
+            + 'automático (falta a biblioteca do WhatsApp). Suba o '
+            + 'server.js e o package.json novos e tente de novo.',
+          codigo: 'whatsapp_indisponivel',
+        });
+      }
+      await waAbrirConexao(conta, 25000);
+      return responderEstado();
+    }
+    if (url.pathname === '/whatsapp/desconectar') {
+      const cx = waConexoes.get(conta.id);
+      if (cx && cx.sock) {
+        try { await cx.sock.logout(); } catch (e) { /* ja fora */ }
+        waFecharSocket(conta.id);
+      }
+      waConexoes.delete(conta.id);
+      config.ativo = false;
+      delete config.mock_conectado;
+      await waApagarRegistro(conta.id).catch(() => {});
+      await waSalvarConfig(conta.id);
+      waMarcarConectadoPainel(conta, false);
+      return responderEstado();
+    }
+    if (url.pathname === '/whatsapp/config') {
+      if (typeof body.ativo === 'boolean') config.ativo = body.ativo;
+      if (typeof body.chave_pix === 'string') {
+        config.chave_pix = body.chave_pix.trim().slice(0, 200);
+      }
+      if (typeof body.modelo === 'string') {
+        config.modelo = body.modelo.trim().slice(0, 1000);
+      }
+      await waSalvarConfig(conta.id);
+      return responderEstado();
+    }
+    if (url.pathname === '/whatsapp/teste') {
+      const temSessao = WHATSAPP_MOCK
+        ? !!config.mock_conectado : await waTemSessao(conta.id);
+      if (!temSessao) {
+        return sendJson(res, 400, {
+          erro: 'Conecte seu WhatsApp pelo QR code antes de enviar '
+            + 'o teste.',
+          codigo: 'whatsapp_desconectado',
+        });
+      }
+      const cx = waConexoes.get(conta.id);
+      let numero = (cx && cx.numero) || '';
+      const textoTeste = '✅ Teste do D2STREAMING Clientes: o lembrete '
+        + 'automático no WhatsApp está funcionando neste número. '
+        + 'É só um teste, pode ignorar.';
+      try {
+        if (WHATSAPP_MOCK) {
+          numero = '5500000000000';
+          await waEnviarTexto(conta, numero, textoTeste);
+        } else {
+          const sock = await waGarantirConectado(conta, 60000);
+          if (!sock) {
+            return sendJson(res, 400, {
+              erro: 'Não consegui conectar no seu WhatsApp agora. '
+                + 'Confira se o aparelho continua conectado em '
+                + 'WhatsApp > Aparelhos conectados e tente de novo.',
+              codigo: 'whatsapp_desconectado',
+            });
+          }
+          const eu = sock.user || {};
+          numero = waNumeroDoJid(eu.phoneNumber || eu.id) || numero;
+          const jidProprio = eu.id
+            || (numero ? numero + '@s.whatsapp.net' : '');
+          if (!jidProprio) throw new Error('sem_numero');
+          await sock.sendMessage(jidProprio, { text: textoTeste });
+          waFecharSocket(conta.id);
+        }
+      } catch (e) {
+        return sendJson(res, 502, {
+          erro: 'Não consegui enviar o teste agora. Confira a conexão '
+            + 'do WhatsApp e tente de novo em instantes.',
+          codigo: 'whatsapp_falha_envio',
+        });
+      }
+      return responderEstado({ teste_enviado: true, numero });
+    }
+
+
+    return sendJson(res, 404, { erro: 'rota nao encontrada' });
+  } catch (e) {
+    console.error('WhatsApp: erro na rota ' + url.pathname + ':',
+      String((e && e.message) || e).slice(0, 200));
+    return sendJson(res, 500, {
+      erro: 'Erro no lembrete automático. Tente de novo em instantes.',
+      codigo: 'whatsapp_erro',
+    });
+  }
 }
 
 // ---------- HTTP ----------
@@ -3435,6 +4196,11 @@ const server = http.createServer(async (req, res) => {
         processarPagamento(paymentId).catch((e) => console.error('webhook:', e.message));
       }
       return sendJson(res, 200, { ok: true });
+    }
+
+// ----- WhatsApp automatico via QR (v5.8 TESTE) -----
+    if (req.method === 'POST' && url.pathname.startsWith('/whatsapp/')) {
+      return waTratarRota(req, res, url);
     }
 
     return sendJson(res, 404, { erro: 'rota nao encontrada' });
