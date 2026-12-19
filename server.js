@@ -2820,6 +2820,7 @@ function waDiagnostico(contaId) {
     qr_gerado_em: (cx && cx.qrEm) || 0,
     tentativas: (cx && cx.tentativas) || 0,
     sessao_parcial_limpa: !!(cx && cx.parcialLimpa),
+    ultimo_teste: (cx && cx.ultimoTeste) || null,
   };
 }
 function waEstadoPublico(contaId, temSessao) {
@@ -3080,6 +3081,75 @@ async function waGarantirConectado(conta, timeoutMs) {
   }
   return null;
 }
+function waComTimeout(promessa, ms, rotulo) {
+  return Promise.race([promessa, new Promise((_, rejeitar) => {
+    const t = setTimeout(() => rejeitar(new Error(rotulo || 'timeout')), ms);
+    if (t.unref) t.unref();
+  })]);
+}
+// Baileys 7: sessoes novas sao LID. Pra cliente, resolve PN->LID pela
+// biblioteca (getLIDForPN) e cai pro JID de telefone se nao houver
+// mapeamento. Pro proprio numero (teste) usa sempre o JID de telefone,
+// que e a conversa consigo mesmo.
+async function waResolverDestino(sock, numeroDigitos, proprio) {
+  const pnJid = numeroDigitos + '@s.whatsapp.net';
+  if (proprio) return { jid: pnJid, tipo: 'telefone' };
+  try {
+    const mapa = sock && sock.signalRepository
+      && sock.signalRepository.lidMapping;
+    if (mapa && typeof mapa.getLIDForPN === 'function') {
+      const lid = await waComTimeout(
+        Promise.resolve(mapa.getLIDForPN(pnJid)), 8000, 'lid_timeout');
+      if (lid && String(lid).endsWith('@lid')) {
+        return { jid: String(lid), tipo: 'lid' };
+      }
+    }
+  } catch (e) { /* sem mapeamento: usa o telefone */ }
+  return { jid: pnJid, tipo: 'telefone' };
+}
+// Envia e espera a confirmacao do servidor do WhatsApp
+// (messages.update com status >= 2 = SERVER_ACK). Status 0 = erro.
+// Se a confirmacao nao voltar em 15s, devolve ack 'sem_confirmacao'
+// (a mensagem pode ter saido; nao repetir pra nao duplicar).
+async function waEnviarConfirmado(sock, jid, texto) {
+  let msgId = '';
+  let resolverAck;
+  const promessaAck = new Promise((resolve) => { resolverAck = resolve; });
+  const aoAtualizar = (atualizacoes) => {
+    for (const u of atualizacoes || []) {
+      if (!u || !u.key || !msgId || u.key.id !== msgId) continue;
+      const status = u.update && u.update.status;
+      if (status === 0) resolverAck('erro');
+      else if (typeof status === 'number' && status >= 2) {
+        resolverAck('confirmado');
+      }
+    }
+  };
+  const podeOuvir = sock && sock.ev
+    && typeof sock.ev.on === 'function';
+  if (podeOuvir) sock.ev.on('messages.update', aoAtualizar);
+  try {
+    const enviada = await waComTimeout(
+      sock.sendMessage(jid, { text: texto }), 30000, 'envio_timeout');
+    msgId = (enviada && enviada.key && enviada.key.id) || '';
+    if (!msgId) return { ack: 'sem_confirmacao' };
+    const ack = await Promise.race([promessaAck,
+      new Promise((resolve) => {
+        const t = setTimeout(() => resolve('sem_confirmacao'), 15000);
+        if (t.unref) t.unref();
+      })]);
+    if (ack === 'erro') throw new Error('whatsapp_ack_erro');
+    return { ack };
+  } finally {
+    if (podeOuvir) {
+      const remover = sock.ev.off || sock.ev.removeListener;
+      if (typeof remover === 'function') {
+        try { remover.call(sock.ev, 'messages.update', aoAtualizar); }
+        catch (e) { /* listener velho nao derruba */ }
+      }
+    }
+  }
+}
 async function waEnviarTexto(conta, numeroDigitos, texto) {
   if (WHATSAPP_MOCK) {
     waMockEnviados.push({ conta: conta.id, numero: numeroDigitos,
@@ -3089,8 +3159,10 @@ async function waEnviarTexto(conta, numeroDigitos, texto) {
   }
   const sock = await waGarantirConectado(conta, 60000);
   if (!sock) throw new Error('whatsapp_desconectado');
-  const jid = numeroDigitos + '@s.whatsapp.net';
-  await sock.sendMessage(jid, { text: texto });
+  const destino = await waResolverDestino(sock, numeroDigitos, false);
+  const resultado = await waEnviarConfirmado(sock, destino.jid, texto);
+  console.log('WhatsApp: envio para cliente (' + destino.tipo
+    + ', ack ' + resultado.ack + ').');
   return true;
 }
 
@@ -3253,7 +3325,9 @@ async function waRodarAgendador() {
         }
         await waSalvarConfig(conta.id);
       }
-      // Conecta sob demanda e desconecta depois do lote.
+      // Conecta sob demanda e desconecta depois do lote; espera 5s
+      // com o socket aberto pra confirmacao nao se perder no fechamento.
+      if (enviadosHoje > 0) await waDormir(5000);
       waFecharSocket(conta.id);
     }
   } catch (e) {
@@ -3435,48 +3509,78 @@ async function waTratarRota(req, res, url) {
         ? !!config.mock_conectado : await waTemSessao(conta.id);
       if (!temSessao) {
         return sendJson(res, 400, {
-          erro: 'Conecte seu WhatsApp pelo QR code antes de enviar '
-            + 'o teste.',
+          erro: 'Conecte seu WhatsApp pelo código ou QR code antes de '
+            + 'enviar o teste.',
           codigo: 'whatsapp_desconectado',
+          diagnostico: waDiagnostico(conta.id),
         });
       }
-      const cx = waConexoes.get(conta.id);
-      let numero = (cx && cx.numero) || '';
       const textoTeste = '✅ Teste do D2STREAMING Clientes: o lembrete '
         + 'automático no WhatsApp está funcionando neste número. '
         + 'É só um teste, pode ignorar.';
+      const registrarTeste = (ok, detalhe, ack) => {
+        let cx = waConexoes.get(conta.id);
+        if (!cx) { cx = { sock: null, estado: 'conectado' };
+          waConexoes.set(conta.id, cx); }
+        cx.ultimoTeste = { em: Date.now(), ok: !!ok,
+          detalhe: String(detalhe || '').slice(0, 160),
+          ack: ack || '' };
+      };
       try {
         if (WHATSAPP_MOCK) {
-          numero = '5500000000000';
-          await waEnviarTexto(conta, numero, textoTeste);
-        } else {
-          const sock = await waGarantirConectado(conta, 60000);
-          if (!sock) {
-            return sendJson(res, 400, {
-              erro: 'Não consegui conectar no seu WhatsApp agora. '
-                + 'Confira se o aparelho continua conectado em '
-                + 'WhatsApp > Aparelhos conectados e tente de novo.',
-              codigo: 'whatsapp_desconectado',
-            });
-          }
-          const eu = sock.user || {};
-          numero = waNumeroDoJid(eu.phoneNumber || eu.id) || numero;
-          const jidProprio = eu.id
-            || (numero ? numero + '@s.whatsapp.net' : '');
-          if (!jidProprio) throw new Error('sem_numero');
-          await sock.sendMessage(jidProprio, { text: textoTeste });
-          waFecharSocket(conta.id);
+          await waEnviarTexto(conta, '5500000000000', textoTeste);
+          registrarTeste(true, 'mock', 'confirmado');
+          return responderEstado({ teste_enviado: true,
+            numero: '5500000000000', teste_ack: 'confirmado' });
         }
+        const sock = await waGarantirConectado(conta, 60000);
+        if (!sock) {
+          registrarTeste(false, 'sem_conexao', '');
+          return sendJson(res, 400, {
+            erro: 'Não consegui conectar no seu WhatsApp agora. '
+              + 'Confira se o aparelho continua conectado em '
+              + 'WhatsApp > Aparelhos conectados e tente de novo.',
+            codigo: 'whatsapp_desconectado',
+            diagnostico: waDiagnostico(conta.id),
+          });
+        }
+        const eu = sock.user || {};
+        // sock.user.id no Baileys 7 pode ser LID (ou vir com sufixo de
+        // aparelho); o teste vai pro JID de telefone, conversa consigo
+        // mesmo. phoneNumber traz o numero quando id e LID.
+        const cxAtual = waConexoes.get(conta.id);
+        const numero = waNumeroDoJid(eu.phoneNumber)
+          || (eu.id && String(eu.id).endsWith('@s.whatsapp.net')
+            ? waNumeroDoJid(eu.id) : '')
+          || (cxAtual && cxAtual.numero) || '';
+        if (!numero) throw new Error('sem_numero');
+        const destino = await waResolverDestino(sock, numero, true);
+        const resultado = await waEnviarConfirmado(
+          sock, destino.jid, textoTeste);
+        // Mantem o socket aberto 5s: fechar na hora podia matar a
+        // entrega/confirmacao da mensagem recem-enviada.
+        await waDormir(5000);
+        waFecharSocket(conta.id);
+        registrarTeste(true, 'enviado (' + destino.tipo + ')',
+          resultado.ack);
+        console.log('WhatsApp: teste enviado (conta ' + conta.id
+          + ', ack ' + resultado.ack + ').');
+        return responderEstado({ teste_enviado: true, numero,
+          teste_ack: resultado.ack });
       } catch (e) {
+        const detalhe = String((e && e.message) || e).slice(0, 160);
+        registrarTeste(false, detalhe, '');
+        console.error('WhatsApp: falha no teste (conta ' + conta.id
+          + '):', detalhe);
         return sendJson(res, 502, {
-          erro: 'Não consegui enviar o teste agora. Confira a conexão '
-            + 'do WhatsApp e tente de novo em instantes.',
+          erro: 'Não consegui enviar o teste agora (' + detalhe + '). '
+            + 'Confira a conexão do WhatsApp e tente de novo em '
+            + 'instantes.',
           codigo: 'whatsapp_falha_envio',
+          diagnostico: waDiagnostico(conta.id),
         });
       }
-      return responderEstado({ teste_enviado: true, numero });
     }
-
 
     return sendJson(res, 404, { erro: 'rota nao encontrada' });
   } catch (e) {
