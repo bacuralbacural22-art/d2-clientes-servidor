@@ -467,10 +467,60 @@ async function carregarDoBanco() {
     + 'local; confira a DATABASE_URL no Render.');
 }
 
-// ---------- valor do plano (editavel no painel /admin) ----------
-function precoAtual() {
+// ---------- planos (v5.14, editaveis no painel /admin) ----------
+// Quatro planos com limite de cadastros. Guardados em db.config.planos;
+// sem nada guardado valem os padroes do Daniel (Base usa o preco antigo
+// db.config.preco, se houver, para nao mudar o valor de quem ja pagava).
+// App antigo (sem escolher plano) = Base, preco de sempre.
+const PLANOS_PADRAO = [
+  { id: 'base', nome: 'Base', preco: 11.00, limite: 50 },
+  { id: 'start', nome: 'Start', preco: 14.99, limite: 100 },
+  { id: 'basic', nome: 'Basic', preco: 19.99, limite: 250 },
+  { id: 'control', nome: 'Control', preco: 29.99, limite: 500 },
+];
+function planosAtual() {
+  const guardados = Array.isArray(db.config.planos) ? db.config.planos : [];
+  return PLANOS_PADRAO.map((padrao) => {
+    const g = guardados.find((x) => x && x.id === padrao.id) || {};
+    let preco = parseFloat(g.preco);
+    if (!(Number.isFinite(preco) && preco > 0 && preco <= 1000)) {
+      preco = padrao.id === 'base' ? precoLegado() : padrao.preco;
+    }
+    let limite = parseInt(g.limite, 10);
+    if (!(Number.isFinite(limite) && limite >= 1 && limite <= 100000)) {
+      limite = padrao.limite;
+    }
+    const nome = String(g.nome || '').trim().slice(0, 30) || padrao.nome;
+    return { id: padrao.id, nome, preco: Math.round(preco * 100) / 100, limite };
+  });
+}
+function precoLegado() {
   const p = parseFloat(db.config.preco);
   return (Number.isFinite(p) && p > 0 && p <= 1000) ? p : PRECO_PADRAO;
+}
+function planoPorId(id) {
+  const planos = planosAtual();
+  return planos.find((x) => x.id === String(id || '').trim().toLowerCase())
+    || planos[0];
+}
+// Preco "de sempre" (Base): app antigo e pagina inicial usam este.
+function precoAtual() { return planosAtual()[0].preco; }
+// Campos de plano de uma conta/licenca para as respostas de status.
+// Grandfather: conta paga antiga sem plano gravado nao e travada pelo
+// limite ate renovar ESCOLHENDO um plano (app novo sempre manda o
+// plano_id no Pix; pagamento aprovado grava e o limite passa a valer).
+// Teste gratis: limite null (sem limite, como sempre foi).
+function camposPlano(dono) {
+  const definido = !!(dono && dono.plano_id);
+  const plano = planoPorId(definido ? dono.plano_id : 'base');
+  const pagou = !!(dono && dono.pagou);
+  return {
+    planos: planosAtual(),
+    plano_atual: plano,
+    plano_definido: definido,
+    grandfather: pagou && !definido,
+    limite_cadastros: (pagou && definido) ? plano.limite : null,
+  };
 }
 function diasPlano() {
   const d = parseInt(db.config.dias_plano, 10);
@@ -906,7 +956,7 @@ function reservasCupom(codigo, referenciaAtual) {
 // Valida o cupom para esta referencia/conta. Devolve null se nao veio
 // cupom, {cupom, valor_final, desconto} se valido, ou {mensagem} com o
 // motivo da recusa (pt-BR, para mostrar no app).
-function validarCupom(codigoBruto, referencia, emailConta) {
+function validarCupom(codigoBruto, referencia, emailConta, precoPlano) {
   const codigo = normalizarCupom(codigoBruto);
   if (!codigo) return null;
   const cupom = db.cupons[codigo];
@@ -929,7 +979,8 @@ function validarCupom(codigoBruto, referencia, emailConta) {
       >= cupom.limite_usos) {
     return { mensagem: 'Este cupom já esgotou (limite de usos atingido).' };
   }
-  const preco = precoAtual();
+  const preco = (Number.isFinite(precoPlano) && precoPlano > 0)
+    ? precoPlano : precoAtual();
   let descontoBruto = cupom.tipo === 'percentual'
     ? preco * (parseFloat(cupom.valor) || 0) / 100
     : (parseFloat(cupom.valor) || 0);
@@ -994,6 +1045,7 @@ function statusDe(expiraEm, pagou, licencaToken, extra, bloqueada) {
     licenca_token: licencaToken,
     // Valor atual do plano: o app mostra sem precisar atualizar.
     preco: precoAtual(), dias_plano: diasPlano(), dias_teste: diasTeste(),
+    planos: planosAtual(),
     // v3.7: bloqueio da conta e aviso do dono (contrato com o app).
     bloqueada: !!bloqueada,
     aviso: avisoAtual(),
@@ -1024,6 +1076,8 @@ function statusLicenca(lic) {
     return {
       status: 'novo', expira_em: null, dias_restantes: 0, horas_restantes: 0,
       preco: precoAtual(), dias_plano: diasPlano(), dias_teste: diasTeste(),
+      planos: planosAtual(), plano_atual: planosAtual()[0],
+      plano_definido: false, grandfather: false, limite_cadastros: null,
       bloqueada: false, aviso: avisoAtual(),
       versao_mais_nova: versaoAppAtual(),
       versao_codigo_mais_nova: versaoCodigoAppAtual(),
@@ -1034,13 +1088,14 @@ function statusLicenca(lic) {
   if (lic.conta_email && db.contas[lic.conta_email]) {
     return statusConta(db.contas[lic.conta_email]);
   }
-  return statusDe(lic.expira_em, lic.pagou, assinarLicenca(lic));
+  return statusDe(lic.expira_em, lic.pagou, assinarLicenca(lic),
+    camposPlano(lic));
 }
 
 function statusConta(conta) {
-  return statusDe(conta.expira_em, conta.pagou, assinarLicencaConta(conta), {
-    conta: true, email: conta.email,
-  }, !!conta.bloqueada);
+  return statusDe(conta.expira_em, conta.pagou, assinarLicencaConta(conta),
+    Object.assign({ conta: true, email: conta.email }, camposPlano(conta)),
+    !!conta.bloqueada);
 }
 
 function estenderLicenca(deviceId, dias) {
@@ -1106,14 +1161,17 @@ function mpRequest(method, caminho, body, extraHeaders) {
 }
 
 // cupomInfo (opcional, ja validado): {cupom, valor_final, desconto}.
-async function criarPagamentoPix(referencia, emailPagador, cupomInfo) {
-  const preco = precoAtual();
+// plano (v5.14): plano escolhido no app; sem plano_id no corpo (app
+// antigo) quem chama passa null e vale o Base, sem gravar plano na
+// conta (grandfather preservado ate renovar escolhendo plano).
+async function criarPagamentoPix(referencia, emailPagador, cupomInfo, plano) {
+  const preco = plano ? plano.preco : precoAtual();
   const valor = cupomInfo ? cupomInfo.valor_final : preco;
   const dias = diasPlano();
-  const extraCupom = cupomInfo ? {
+  const extraCupom = Object.assign(cupomInfo ? {
     valor_original: preco, desconto: cupomInfo.desconto,
     cupom: cupomInfo.cupom.codigo,
-  } : {};
+  } : {}, plano ? { plano_id: plano.id, plano_nome: plano.nome } : {});
   if (MODO_TESTE) {
     const id = 'teste-' + crypto.randomUUID();
     db.pagamentos_teste[id] = Object.assign({
@@ -1132,6 +1190,7 @@ async function criarPagamentoPix(referencia, emailPagador, cupomInfo) {
   const body = {
     transaction_amount: valor,
     description: 'D2STREAMING Clientes - assinatura mensal'
+      + (plano ? ' plano ' + plano.nome : '')
       + (cupomInfo ? ' (cupom ' + cupomInfo.cupom.codigo + ')' : ''),
     payment_method_id: 'pix',
     external_reference: referencia,
@@ -1173,13 +1232,14 @@ async function processarPagamento(paymentId) {
   if (db.pagamentos_processados.includes(String(paymentId))) return false;
 
   let referencia = null, valor = 0, aprovado = false, dias = null;
-  let valorEsperado = null, cupomCodigo = null;
+  let valorEsperado = null, cupomCodigo = null, planoId = null;
   if (MODO_TESTE && db.pagamentos_teste[paymentId]) {
     referencia = db.pagamentos_teste[paymentId].device_id;
     valor = db.pagamentos_teste[paymentId].valor;
     valorEsperado = valor; // valor da epoca em que o Pix foi gerado
     dias = db.pagamentos_teste[paymentId].dias || null;
     cupomCodigo = db.pagamentos_teste[paymentId].cupom || null;
+    planoId = db.pagamentos_teste[paymentId].plano_id || null;
     aprovado = true;
   } else {
     if (MODO_TESTE) return false; // id desconhecido em modo teste
@@ -1197,6 +1257,7 @@ async function processarPagamento(paymentId) {
   }
   if (pendente && pendente.dias) dias = pendente.dias;
   if (pendente && pendente.cupom) cupomCodigo = pendente.cupom;
+  if (pendente && pendente.plano_id) planoId = pendente.plano_id;
   if (valor + 0.001 < valorEsperado) {
     console.warn('Pagamento', paymentId, 'com valor menor que o esperado:', valor);
     return false;
@@ -1207,11 +1268,20 @@ async function processarPagamento(paymentId) {
   let emailConta = null;
   if (String(referencia).startsWith('conta:')) {
     const conta = contaPorId(String(referencia).slice('conta:'.length));
-    if (conta) { emailConta = conta.email; estenderLicencaConta(conta, dias); }
+    if (conta) {
+      emailConta = conta.email;
+      if (planoId) conta.plano_id = planoPorId(planoId).id;
+      estenderLicencaConta(conta, dias);
+    }
     else console.warn('Pagamento', paymentId, 'para conta desconhecida:', referencia);
   } else {
     const lic = db.licencas[referencia];
     if (lic && lic.conta_email) emailConta = lic.conta_email;
+    if (planoId && lic && lic.conta_email && db.contas[lic.conta_email]) {
+      db.contas[lic.conta_email].plano_id = planoPorId(planoId).id;
+    } else if (planoId && lic) {
+      lic.plano_id = planoPorId(planoId).id;
+    }
     estenderLicenca(referencia, dias);
   }
   // v3.7: historico de pagamentos (idempotente pelo payment_id: webhook
@@ -1227,6 +1297,7 @@ async function processarPagamento(paymentId) {
       valor: Math.round(valor * 100) / 100,
       dias: diasConcedidos,
       cupom: cupomCodigo || null,
+      plano_id: planoId || null,
     });
   }
   // v3.7: o uso do cupom so conta agora, com o pagamento aprovado.
@@ -1611,6 +1682,9 @@ function dadosAdmin() {
       // WhatsApp automatico (v5.9 teste): so conectado sim/nao,
       // nunca sessao, numero nem conversa no painel.
       whatsapp_conectado: !!conta.whatsapp_conectado,
+      plano: planoPorId(conta.plano_id || 'base'),
+      plano_definido: !!conta.plano_id,
+      grandfather: !!conta.pagou && !conta.plano_id,
       // Localizacao aproximada pela internet (cidade/UF/pais + visto
       // em); null enquanto a conta nao abrir o aplicativo de novo.
       localizacao: (conta.localizacao && conta.localizacao.cidade)
@@ -1689,13 +1763,17 @@ function dadosAdmin() {
   return {
     totais,
     preco: precoAtual(),
+    planos: planosAtual(),
     dias_plano: diasPlano(),
     dias_teste: diasTeste(),
     versao_app: versaoAppAtual(),
     versao_codigo_app: versaoCodigoAppAtual(),
     link_download_app: linkDownloadAppAtual(),
-    // Estimativa pelos prazos (ativos pagos x preco), nao extrato.
-    receita_estimada_mes: totais.ativos * precoAtual(),
+    // Estimativa pelos prazos: soma do preco do plano de cada conta
+    // ativa paga (sem plano gravado = Base), nao extrato.
+    receita_estimada_mes: Math.round(contas
+      .filter((c) => c.situacao === 'ativo')
+      .reduce((acc, c) => acc + c.plano.preco, 0) * 100) / 100,
     contas,
     historico: historico.slice(0, 100),
     historico_total: historico.length,
@@ -2052,6 +2130,12 @@ function paginaPainelAdmin(url, aviso) {
     + '<td class="nowrap" data-label="Restam">'
     + (c.situacao === 'vencido' ? '-' : c.dias_restantes + ' dia(s)') + '</td>'
     + '<td class="nowrap" data-label="Vence em">' + formatarData(c.expira_em) + '</td>'
+    + '<td data-label="Plano">📋 <b>' + escaparHtml(c.plano.nome) + '</b> '
+    + formatarReais(c.plano.preco) + '/mês<br><span class="pequeno">até '
+    + c.plano.limite + ' cadastros'
+    + (c.grandfather ? ' • conta antiga, limite só após renovar escolhendo plano'
+      : (c.plano_definido ? '' : ' • ainda não escolheu (teste/sem pagamento)'))
+    + '</span></td>'
     + '<td data-label="Clientes do comprador">' + celulaClientes(c) + '</td>'
     + '<td data-label="Localização">' + celulaLocalizacao(c) + '</td>'
     + '<td class="nowrap" data-label="Cadastro">' + formatarData(c.criado_em) + '</td>'
@@ -2114,7 +2198,7 @@ function paginaPainelAdmin(url, aviso) {
   const SECOES = [
     ['visao', '📊 Visão geral'],
     ['contas', '👥 Contas'],
-    ['plano', '💰 Valor do plano'],
+    ['plano', '📋 Planos'],
     ['pagamentos', '🧾 Pagamentos'],
     ['cupons', '🏷️ Cupons'],
     ['aviso', '📣 Aviso pros compradores'],
@@ -2152,8 +2236,8 @@ function paginaPainelAdmin(url, aviso) {
     + '<div class="cartao"><div class="n">' + dados.totais.bloqueadas + '</div>'
     + '<div class="r">🚫 contas bloqueadas</div></div>'
     + '<div class="cartao"><div class="n">' + formatarReais(dados.receita_estimada_mes) + '</div>'
-    + '<div class="r">receita estimada/mês (' + dados.totais.ativos + ' × '
-    + formatarReais(dados.preco) + ')</div></div>'
+    + '<div class="r">receita estimada/mês (soma dos planos dos '
+    + dados.totais.ativos + ' ativos)</div></div>'
     + '<div class="cartao"><div class="n">' + formatarReais(dados.recebido_mes_atual) + '</div>'
     + '<div class="r">💰 recebido neste mês (Pix aprovados)</div></div>'
     + '<div class="cartao"><div class="n">' + formatarReais(dados.recebido_mes_anterior) + '</div>'
@@ -2228,30 +2312,44 @@ function paginaPainelAdmin(url, aviso) {
     + (lista.length
       ? '<div class="tabela-rola"><table class="tabela-contas"><thead><tr>'
         + '<th>E-mail</th><th>Situação</th>'
-        + '<th>Restam</th><th>Vence em</th><th>Clientes do comprador</th>'
+        + '<th>Restam</th><th>Vence em</th><th>Plano</th>'
+    + '<th>Clientes do comprador</th>'
         + '<th>Localização</th>'
         + '<th>Cadastro</th><th>Ações</th></tr></thead><tbody>'
         + linhas + '</tbody></table></div>'
       : '<p>Nenhuma conta encontrada com esse filtro.</p>');
 
+  const camposPlanos = dados.planos.map((pl, i) =>
+    '<div style="border:1px solid #4a2b3d;border-radius:10px;padding:10px;'
+    + 'margin-top:10px"><b>📋 Plano ' + (i + 1) + '</b>'
+    + '<div style="display:flex;flex-wrap:wrap;gap:10px;margin-top:8px">'
+    + '<label>Nome<input type="text" name="plano' + i + '_nome" maxlength="30"'
+    + ' required value="' + escaparHtml(pl.nome) + '"></label>'
+    + '<label>Valor mensal (R$)<input type="text" name="plano' + i + '_preco"'
+    + ' inputmode="decimal" required value="'
+    + pl.preco.toFixed(2).replace('.', ',') + '"></label>'
+    + '<label>Limite de cadastros<input type="number" name="plano' + i
+    + '_limite" min="1" max="100000" required value="' + pl.limite
+    + '"></label></div></div>').join('');
   const secPlano =
-    '<div class="plano"><h2>💰 Valor do plano</h2>'
-    + '<p class="sub" style="margin:0">Hoje: <b>' + formatarReais(dados.preco)
-    + '</b> por ' + dados.dias_plano + ' dias, com ' + dados.dias_teste
-    + ' dia(s) de teste grátis. Mudou aqui, vale na hora para os próximos '
-    + 'Pix — quem já pagou não muda, e Pix já gerado no valor antigo '
-    + 'continua valendo.</p>'
+    '<div class="plano"><h2>📋 Planos</h2>'
+    + '<p class="sub" style="margin:0">Planos que o comprador escolhe no '
+    + 'aplicativo antes de pagar o Pix. Mudou aqui, vale na hora para os '
+    + 'próximos Pix — quem já pagou não muda, e Pix já gerado no valor '
+    + 'antigo continua valendo. Conta antiga paga, de antes dos planos, '
+    + 'não é travada pelo limite até renovar escolhendo um plano. No '
+    + 'teste grátis não há limite de cadastros.</p>'
     + '<form method="POST" action="/admin/preco" '
-    + 'onsubmit="return confirm(\'Salvar o novo valor do plano? '
-    + 'Ele vale na hora para os próximos Pix.\')">'
-    + '<label>Valor mensal (R$)<input type="text" name="preco" '
-    + 'inputmode="decimal" required value="'
-    + dados.preco.toFixed(2).replace('.', ',') + '"></label>'
+    + 'onsubmit="return confirm(\'Salvar os planos? Eles valem na hora '
+    + 'para os próximos Pix.\')" style="display:block">'
+    + camposPlanos
+    + '<div style="display:flex;flex-wrap:wrap;gap:10px;margin-top:12px;'
+    + 'align-items:flex-end">'
     + '<label>Dias do plano<input type="number" name="dias_plano" '
     + 'min="1" max="366" required value="' + dados.dias_plano + '"></label>'
     + '<label>Dias de teste grátis<input type="number" name="dias_teste" '
     + 'min="0" max="90" required value="' + dados.dias_teste + '"></label>'
-    + '<button type="submit">Salvar valor</button></form></div>';
+    + '<button type="submit">Salvar planos</button></div></form></div>';
 
   const secPagamentos =
     '<div class="plano"><h2>🧾 Histórico de pagamentos</h2>'
@@ -4145,36 +4243,73 @@ const server = http.createServer(async (req, res) => {
         return sendJson(res, 200, dadosAdmin());
       }
       if (req.method === 'POST' && url.pathname === '/admin/preco') {
-        // Alterar o valor do plano: so o dono, logado no painel.
+        // Alterar os planos: so o dono, logado no painel.
         if (!sessaoAdminValida(req)) {
           return sendHtml(res, 401, paginaLoginAdmin(
-            'Entre no painel para alterar o valor do plano.'));
+            'Entre no painel para alterar os planos.'));
         }
         const form = await readForm(req);
-        const preco = parseValorBR(form.preco);
         const diasP = parseInt(form.dias_plano, 10);
         const diasT = parseInt(form.dias_teste, 10);
         let erro = '';
-        if (preco === null || preco <= 0 || preco > 1000) {
-          erro = 'Valor inválido: digite um valor maior que zero e até '
-            + 'R$ 1.000,00, por exemplo 19,90.';
-        } else if (!Number.isFinite(diasP) || diasP < 1 || diasP > 366) {
+        // Formulario novo: plano0..3 nome/preco/limite. Formulario
+        // antigo (so preco) continua aceito: vira o preco do Base.
+        let novosPlanos = null;
+        if (form.plano0_preco !== undefined) {
+          novosPlanos = [];
+          for (let i = 0; i < PLANOS_PADRAO.length && !erro; i++) {
+            const nome = String(form['plano' + i + '_nome'] || '')
+              .trim().slice(0, 30);
+            const precoPl = parseValorBR(form['plano' + i + '_preco']);
+            const limitePl = parseInt(form['plano' + i + '_limite'], 10);
+            if (!nome) {
+              erro = 'Nome do plano ' + (i + 1) + ' vazio: digite um nome.';
+            } else if (precoPl === null || precoPl <= 0 || precoPl > 1000) {
+              erro = 'Valor do plano ' + nome + ' inválido: digite um '
+                + 'valor maior que zero e até R$ 1.000,00, por exemplo 19,99.';
+            } else if (!Number.isFinite(limitePl) || limitePl < 1
+                || limitePl > 100000) {
+              erro = 'Limite do plano ' + nome + ' inválido: digite um '
+                + 'número de 1 a 100000 cadastros.';
+            } else {
+              novosPlanos.push({
+                id: PLANOS_PADRAO[i].id, nome, preco: precoPl, limite: limitePl,
+              });
+            }
+          }
+        } else {
+          const preco = parseValorBR(form.preco);
+          if (preco === null || preco <= 0 || preco > 1000) {
+            erro = 'Valor inválido: digite um valor maior que zero e até '
+              + 'R$ 1.000,00, por exemplo 19,90.';
+          } else {
+            novosPlanos = planosAtual();
+            novosPlanos[0].preco = preco;
+          }
+        }
+        if (!erro && (!Number.isFinite(diasP) || diasP < 1 || diasP > 366)) {
           erro = 'Dias do plano inválidos: digite um número de 1 a 366.';
-        } else if (!Number.isFinite(diasT) || diasT < 0 || diasT > 90) {
+        } else if (!erro && (!Number.isFinite(diasT) || diasT < 0 || diasT > 90)) {
           erro = 'Dias de teste inválidos: digite um número de 0 a 90.';
         }
         if (erro) return sendHtml(res, 400, paginaPainelAdmin(url, { erro, secao: 'plano' }));
         db.config = Object.assign({}, db.config, {
-          preco, dias_plano: diasP, dias_teste: diasT,
+          planos: novosPlanos,
+          preco: novosPlanos[0].preco, // legado: preco do Base
+          dias_plano: diasP, dias_teste: diasT,
           alterado_em: Date.now(),
         });
         salvar();
-        console.log('Valor do plano alterado no painel: R$ '
-          + preco.toFixed(2) + ' / ' + diasP + ' dias, teste ' + diasT + ' dias');
+        console.log('Planos alterados no painel: '
+          + novosPlanos.map((x) => x.nome + ' R$ ' + x.preco.toFixed(2)
+            + '/' + x.limite).join(', ')
+          + ' / ' + diasP + ' dias, teste ' + diasT + ' dias');
         return sendHtml(res, 200, paginaPainelAdmin(url, {
           secao: 'plano',
-          ok: '✅ Valor salvo: ' + formatarReais(preco) + ' por ' + diasP
-            + ' dias, teste grátis de ' + diasT + ' dia(s). '
+          ok: '✅ Planos salvos: '
+            + novosPlanos.map((x) => x.nome + ' ' + formatarReais(x.preco)
+              + '/mês até ' + x.limite + ' cadastros').join(' • ')
+            + '. Teste grátis de ' + diasT + ' dia(s). '
             + 'Já vale para os próximos Pix.',
         }));
       }
@@ -4857,15 +4992,20 @@ const server = http.createServer(async (req, res) => {
       if (!conta && !deviceId) {
         return sendJson(res, 400, { erro: 'device_id obrigatorio' });
       }
+      // v5.14: plano escolhido no app novo; sem plano_id (app antigo)
+      // vale o Base e nada e gravado na conta (grandfather).
+      const planoEscolhido = body.plano_id
+        ? planoPorId(body.plano_id) : null;
       const cupomInfo = validarCupom(body.cupom, referencia,
-        conta ? conta.email : null);
+        conta ? conta.email : null,
+        planoEscolhido ? planoEscolhido.preco : precoAtual());
       if (cupomInfo && cupomInfo.mensagem) {
         return sendJson(res, 400, {
           erro: 'cupom_invalido', mensagem: cupomInfo.mensagem,
         });
       }
       if (conta) {
-        const pag = await criarPagamentoPix(referencia, conta.email, cupomInfo);
+        const pag = await criarPagamentoPix(referencia, conta.email, cupomInfo, planoEscolhido);
         return sendJson(res, 200, pag);
       }
       if (!db.licencas[deviceId]) {
@@ -4874,7 +5014,7 @@ const server = http.createServer(async (req, res) => {
         };
         salvar();
       }
-      const pag = await criarPagamentoPix(deviceId, null, cupomInfo);
+      const pag = await criarPagamentoPix(deviceId, null, cupomInfo, planoEscolhido);
       return sendJson(res, 200, pag);
     }
 
