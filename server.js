@@ -343,6 +343,10 @@ function normalizarDb() {
   db.notificacoes_dono = db.notificacoes_dono || {};
   // Senha do painel redefinida pela recuperacao (hash scrypt + salt).
   db.admin_senha = db.admin_senha || {};
+  // v5.15: ids de contas excluidas (lapide). Sem isto, a sessao antiga
+  // de outro aparelho recriaria a conta apagada em contaDaSessao.
+  db.contas_excluidas = Array.isArray(db.contas_excluidas)
+    ? db.contas_excluidas : [];
 }
 normalizarDb();
 function dbTemDados() {
@@ -734,6 +738,8 @@ function contaDaSessao(sessaoToken, licencaToken) {
   const dados = conferirPayload(sessaoToken);
   if (!dados || dados.t !== 'sessao' || !dados.c || !dados.email) return null;
   if (!Number.isFinite(dados.exp) || dados.exp < Date.now()) return null;
+  // v5.15: conta excluida nao renasce da sessao antiga.
+  if ((db.contas_excluidas || []).includes(dados.c)) return null;
   let conta = contaPorId(dados.c);
   if (!conta) {
     const comp = conferirComprovanteConta(licencaToken, dados.c);
@@ -4839,6 +4845,86 @@ const server = http.createServer(async (req, res) => {
       }));
     }
 
+
+
+    // ----- conta: excluir conta de vez (v5.15) -----
+    // Autenticado pela sessao + senha da conta. Apaga a conta (com o
+    // backup na nuvem que vive nela), desvincula/apaga licencas de
+    // aparelho ligadas a ela, apaga a sessao de WhatsApp guardada e
+    // deixa lapide do id para sessao antiga nao recriar a conta.
+    // Historico de pagamentos do dono fica, sem o e-mail (anonimizado).
+    if (req.method === 'POST' && url.pathname === '/conta/excluir') {
+      const body = await readBody(req);
+      if (body.sessao_token && sessaoInvalidada(body.sessao_token)) {
+        return sendJson(res, 401, ERRO_SESSAO_INVALIDA);
+      }
+      const conta = contaDaSessao(body.sessao_token, body.licenca_token);
+      if (!conta) {
+        return sendJson(res, 401, {
+          erro: 'Entre na sua conta para excluir.',
+          codigo: 'sem_sessao',
+        });
+      }
+      if (loginBloqueado(conta.email)) {
+        return sendJson(res, 429, {
+          erro: 'Muitas tentativas erradas. Aguarde 10 minutos e tente de novo.',
+          codigo: 'bloqueado',
+        });
+      }
+      if (!conta.senha_hash) {
+        return sendJson(res, 400, {
+          erro: 'Sua conta ainda não tem senha definida. Use "Esqueci '
+            + 'minha senha" na tela de entrada para definir uma e '
+            + 'depois excluir.',
+          codigo: 'sem_senha',
+        });
+      }
+      if (!senhaConfere(conta, String(body.senha || ''))) {
+        registrarFalhaLogin(conta.email);
+        return sendJson(res, 401, {
+          erro: 'Senha errada. A conta não foi excluída.',
+          codigo: 'senha_errada',
+        });
+      }
+      const email = conta.email;
+      const contaId = conta.id;
+      delete db.contas[email];
+      if (!db.contas_excluidas.includes(contaId)) {
+        db.contas_excluidas.push(contaId);
+      }
+      for (const id of Object.keys(db.licencas)) {
+        if (db.licencas[id].conta_email === email) delete db.licencas[id];
+      }
+      for (const h of db.historico_pagamentos) {
+        if (h.email === email) h.email = null;
+        if (h.referencia === 'conta:' + contaId) h.referencia = 'conta:excluida';
+      }
+      for (const codigo of Object.keys(db.cupons)) {
+        const cupom = db.cupons[codigo];
+        if (Array.isArray(cupom.usos)) {
+          for (const u of cupom.usos) {
+            if (u.conta_email === email) u.conta_email = null;
+          }
+        }
+      }
+      delete tentativasLogin[email];
+      salvar();
+      // Sessao/config do WhatsApp guardadas (tabela separada), se houver.
+      try {
+        waFecharSocket(contaId);
+        waConfigs.delete(contaId);
+        waDiagAgendador.delete(contaId);
+        await waApagarRegistro(contaId);
+      } catch (e) {
+        console.error('Excluir conta: erro apagando WhatsApp guardado:',
+          descreverErroBanco(e));
+      }
+      console.log('Conta excluida pelo dono da conta:', email);
+      notificarDono('🗑️ Conta excluída — D2STREAMING Clientes',
+        'A conta ' + email + ' foi excluída pelo próprio usuário '
+        + '(conta, backup na nuvem e assinatura apagados).');
+      return sendJson(res, 200, { ok: true, excluida: true });
+    }
 
     // ----- backup na nuvem da conta (v3.5) -----
     if (req.method === 'POST'
